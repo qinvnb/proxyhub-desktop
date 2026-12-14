@@ -1,0 +1,172 @@
+using System;
+using System.IO;
+using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Linq;
+using Map = System.Collections.Generic.Dictionary<string,object>;
+
+namespace ProxyHub {
+    // Only the private child belongs to the job. Closing the last handle also stops it on a crash.
+    sealed class ChildJob : IDisposable {
+        [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr attr, string name);
+        [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job,int info,IntPtr data,uint size);
+        [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        IntPtr handle = CreateJobObject(IntPtr.Zero,null);
+        public void Attach(Process p) {
+            int bytes = IntPtr.Size == 8 ? 144 : 112;
+            IntPtr buf = Marshal.AllocHGlobal(bytes);
+            try {
+                Marshal.Copy(new byte[bytes],0,buf,bytes);
+                Marshal.WriteInt32(buf,16,0x2000);
+                if (!SetInformationJobObject(handle,9,buf,(uint)bytes) || !AssignProcessToJobObject(handle,p.Handle))
+                    throw new Exception("无法隔离 Mihomo 子进程。");
+            } finally { Marshal.FreeHGlobal(buf); }
+        }
+        public void Dispose() { if(handle != IntPtr.Zero) CloseHandle(handle); handle = IntPtr.Zero; }
+    }
+
+    public sealed class State {
+        public int[] Delay = {-1,-1,-1};
+        public string[] Preferred = new string[3];
+        public string Fast;
+        public long Up,Down;
+        public int Connections;
+        public long DirectBytes,DirectCount,FallbackCount,CacheHits,Probes;
+        public int Cached;
+    }
+
+    sealed class PortBusyException : IOException {
+        internal PortBusyException(int port) : base("端口 "+port+" 已被占用或受限。请修改占用它的客户端端口，释放后将自动重试。") {}
+    }
+    public sealed class Engine : IDisposable {
+        public static readonly string Binary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            @"Clash Verge\verge-mihomo.exe");
+        readonly string pipe = "proxy-hub-" + Guid.NewGuid().ToString("N");
+        readonly ChildJob job = new ChildJob();
+        Process child;
+        internal SmartRoute Smart;
+        public void ClearCache(){if(Smart!=null)Smart.Clear();}
+        public bool Running { get { return child != null && !child.HasExited; } }
+        internal static bool PortAvailable(int port) {
+            var test = new TcpListener(IPAddress.Loopback, port);
+            try { test.ExclusiveAddressUse = true; test.Start(); return true; }
+            catch (SocketException) { return false; }
+            finally { test.Stop(); }
+        }
+        public void Start(string folder, Settings settings) {
+            settings.Config();
+            if (!File.Exists(Binary)) throw new Exception("找不到 Clash Verge 安装目录中的 verge-mihomo.exe。");
+            Directory.CreateDirectory(folder);
+            if(!PortAvailable(settings.Port)) throw new PortBusyException(settings.Port);
+            Smart=new SmartRoute(settings);
+            string json=settings.Config(Smart.Port);
+            var info = new ProcessStartInfo(Binary, "-d \"" + folder + "\" -ext-ctl-pipe \\\\.\\pipe\\" + pipe +
+                " -config " + Convert.ToBase64String(Encoding.UTF8.GetBytes(json))) {
+                UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=folder
+            };
+            child = Process.Start(info);
+            Smart.CoreId=child.Id;
+            try {
+                job.Attach(child);
+                for (int i=0; i<35 && Running; i++) {
+                    try {
+                        Request("GET","/version",null,200);
+                        using (var tcp = new TcpClient()) {
+                            tcp.Connect(IPAddress.Loopback,settings.Port);
+                            tcp.ReceiveTimeout=1000;
+                            var stream=tcp.GetStream();
+                            stream.Write(new byte[]{5,1,0},0,3);
+                            if (stream.ReadByte()==5 && stream.ReadByte()==0) return;
+                        }
+                    } catch (Exception) { Thread.Sleep(80); }
+                }
+                throw new Exception("Mihomo 启动失败，未能验证控制管道和混合端口。");
+            } catch { Dispose(); throw; }
+        }
+        // HTTP/1.0 with connection close keeps replies bounded and avoids a TCP management listener.
+        Map Request(string verb, string path, string body=null,int timeout=2500) {
+            using (var s = new NamedPipeClientStream(".",pipe,PipeDirection.InOut,PipeOptions.Asynchronous)) {
+                s.Connect(timeout);
+                using (var timer = new Timer(_ => s.Dispose(),null,timeout,Timeout.Infinite)) {
+                    byte[] data = Encoding.UTF8.GetBytes(body ?? "");
+                    byte[] header = Encoding.ASCII.GetBytes(verb+" "+path+" HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "+data.Length+"\r\n\r\n");
+                    s.Write(header,0,header.Length);
+                    if(data.Length>0) s.Write(data,0,data.Length);
+                    using (var reader = new StreamReader(s,Encoding.UTF8)) {
+                        string status = reader.ReadLine();
+                        if (status==null || !status.StartsWith("HTTP/1.") || status[9]!='2')
+                            throw new IOException("Mihomo 未接受请求 " + path.Split('?')[0]);
+                        string line;
+                        while ((line=reader.ReadLine())!=null && line.Length>0) {}
+                        string json = reader.ReadToEnd();
+                        return String.IsNullOrWhiteSpace(json) ? new Map() : Settings.Decode<Map>(json);
+                    }
+                }
+            }
+        }
+        public void Reload(Settings settings) {
+            Request("PUT","/configs?force=true",Settings.Encode(new {payload=settings.Config(Smart.Port)}),6000);
+            Smart.Configure(settings);
+        }
+        public void Test(Settings settings) {
+            Parallel.ForEach(Settings.Names, n => {
+                try { Request("GET","/proxies/"+n+"/delay?timeout=5000&url="+Uri.EscapeDataString(settings.TestUrl),null,7000); }
+                catch(IOException) {} // A failed upstream test also creates a zero-delay sample.
+            });
+        }
+        // Go through the same HTTP proxy endpoint as a user application.
+        // The controller's delay API only tests the outbound, bypassing the entry and its rules.
+        public int CheckEntry(Settings settings) {
+            if(!Running) throw new InvalidOperationException("代理核心未运行");
+            var request=(HttpWebRequest)WebRequest.Create(settings.TestUrl);
+            request.Proxy=new WebProxy("http://127.0.0.1:"+settings.Port,false);
+            request.AllowAutoRedirect=false;
+            request.KeepAlive=false;
+            request.Timeout=9000;
+            request.ReadWriteTimeout=9000;
+            request.ConnectionGroupName=Guid.NewGuid().ToString("N");
+            try {
+                using(var response=(HttpWebResponse)request.GetResponse()) return (int)response.StatusCode;
+            } catch(WebException err) {
+                using(var response=err.Response as HttpWebResponse) {
+                    if(response!=null) return (int)response.StatusCode;
+                    throw;
+                }
+            }
+        }
+        public State Read() {
+            var result = new State();
+            var nodes = (Map)Request("GET","/proxies")["proxies"];
+            for(int i=0;i<3;i++) {
+                string key=Settings.Names[i];
+                var node=(Map)nodes[key];
+                var history=(System.Collections.IList)node["history"];
+                if(history.Count>0) result.Delay[i]=Convert.ToInt32(((Map)history[history.Count-1])["delay"]);
+                result.Preferred[i]=(string)((Map)nodes["Prefer"+key])["now"];
+            }
+            result.Fast=(string)((Map)nodes["Fast"])["now"];
+            var stats=Request("GET","/connections");
+            result.Up=Convert.ToInt64(stats["uploadTotal"]);
+            result.Down=Convert.ToInt64(stats["downloadTotal"]);
+            result.Connections=stats["connections"]==null?0:((System.Collections.IList)stats["connections"]).Count;
+            Smart.Update(result);
+            return result;
+        }
+        public void Dispose() {
+            if(Smart!=null){Smart.Dispose();Smart=null;}
+            if (child!=null) {
+                try { if (!child.HasExited) child.Kill(); child.WaitForExit(1500); }
+                catch (InvalidOperationException) {}
+                finally { child.Dispose(); child=null; job.Dispose(); }
+            } else job.Dispose();
+        }
+    }
+}

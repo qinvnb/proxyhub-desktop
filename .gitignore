@@ -1,0 +1,36 @@
+# Local builds, native binaries and test output
+/dist/
+/bin/
+/obj/
+/out/
+/artifacts/
+*.exe
+*.dll
+*.pdb
+*.zip
+*.7z
+*.log
+
+# ProxyHub runtime data and machine-specific paths
+*.local.json
+settings.json
+appearance.json
+restore.json
+*.json.new
+core-*/
+cache.db
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+
+# Editors and OS metadata
+.vs/
+.vscode/
+.idea/
+*.suo
+*.user
+Thumbs.db
+Desktop.ini
+.DS_Store

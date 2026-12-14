@@ -1,0 +1,130 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
+
+namespace ProxyHub {
+    public sealed class Settings {
+        public static readonly string[] Names = { "Phantom", "Clash", "v2rayN" };
+        public static readonly string[] Labels = { "Phantom", "Clash Verge", "v2rayN" };
+        public static readonly string[] Modes = { "智能分流", "最低延迟", "故障转移", "负载均衡", "手动锁定" };
+        public static readonly string[] Targets = {"Phantom", "Clash", "v2rayN", "Fast", "Balance", "DIRECT", "REJECT"};
+        public const int DefaultPort=7890;
+        public int Port = DefaultPort;
+        public int[] Ports = { 7891, 7892, 7903 };
+        public int PortRevision=2;
+        public string[] Protocols = { "http", "socks5", "socks5" };
+        public int Mode = 0, Preferred = 0;
+        public string Rules = String.Join("\r\n", new [] {
+            "openai.com Phantom", "chatgpt.com Phantom", "oaistatic.com Phantom",
+            "oaiusercontent.com Phantom", "anthropic.com v2rayN", "claude.ai v2rayN",
+            "claude.com v2rayN", "gemini.google.com Clash", "generativelanguage.googleapis.com Clash",
+            "github.com Fast", "githubusercontent.com Fast", "cn DIRECT",
+            "@Cursor.exe Phantom", "@claude.exe v2rayN", "@codex.exe Phantom" });
+        public string TestUrl = "https://www.gstatic.com/generate_204";
+        public int Interval = 60;
+        public bool DirectFirst=true;
+        public int DirectTimeout=2000;
+        [ScriptIgnore]
+        public bool UseSmart {get{return Mode==0 && DirectFirst;}}
+        public static string Encode(object value) { return new JavaScriptSerializer().Serialize(value); }
+        public static T Decode<T>(string value) { return new JavaScriptSerializer().Deserialize<T>(value); }
+        public Settings Copy() { return Decode<Settings>(Encode(this)); }
+
+        public static Settings Load(string file) {
+            if(!File.Exists(file)) return new Settings();
+            string raw=File.ReadAllText(file);
+            var current=Decode<Settings>(raw);
+            bool legacy=!Decode<Dictionary<string,object>>(raw).ContainsKey("PortRevision");
+            if((legacy && current.Port==17890) || (current.PortRevision<2 && current.Port==7890)) {
+                // Preserve the pre-swap migration for installations still using Phantom on 7890.
+                current.Port=7891;
+                if(current.Ports.SequenceEqual(new []{7890,7891,7892}) ||
+                   current.Ports.SequenceEqual(new []{7901,7902,7903})) current.Ports=new[]{7890,7892,7903};
+                else {
+                    int conflict=Array.IndexOf(current.Ports,current.Port);
+                    if(conflict>=0) current.Ports[conflict]=Enumerable.Range(7901,4).First(p=>!current.Ports.Contains(p));
+                }
+            }
+            current.PortRevision=2;
+            current.Config();
+            return current;
+        }
+
+        public static void Save(string file, object value) {
+            string temp = file + ".new";
+            File.WriteAllText(temp, Encode(value), new UTF8Encoding(false));
+            if (File.Exists(file)) File.Replace(temp, file, null);
+            else File.Move(temp, file);
+        }
+
+        public string Config(int adapterPort=0) {
+            if(DirectTimeout<500 || DirectTimeout>5000) throw new Exception("直连超时请设在 500–5000 毫秒之间。");
+            if (Mode < 0 || Mode >= Modes.Length || Preferred < 0 || Preferred >= Names.Length ||
+                Ports == null || Ports.Length != 3 || Protocols == null || Protocols.Length != 3 ||
+                Protocols.Any(x => x != "http" && x != "socks5")) throw new Exception("请检查模式和上游协议。");
+            int[] all = Ports.Concat(new [] { Port }).ToArray();
+            if (all.Distinct().Count() != 4 || all.Any(x => x < 1 || x > 65535))
+                throw new Exception("入口和三个上游端口必须各不相同，且在 1 到 65535 之间。");
+            Uri uri;
+            if (!Uri.TryCreate(TestUrl, UriKind.Absolute, out uri) ||
+                (uri.Scheme != "https" && uri.Scheme != "http") || uri.UserInfo != "" || uri.Query != "" ||
+                uri.Fragment != "" || TestUrl.Length > 240 || Interval < 15 || Interval > 3600)
+                throw new Exception("请使用不含账号、查询参数和片段的 HTTP(S) 测速地址，间隔 15 至 3600 秒。");
+
+            var proxies = Names.Select((n,i) => new { name=n, type=Protocols[i], server="127.0.0.1", port=Ports[i], udp=false }).ToList();
+            bool smart=UseSmart && adapterPort>0;
+            if(smart) {
+                if(all.Contains(adapterPort))throw new Exception("内部端口冲突，请重新启动。");
+                proxies.Add(new { name="AutoDirect",type="socks5",server="127.0.0.1",port=adapterPort,udp=false });
+            }
+            var groups = new List<object>();
+            groups.Add(new {name="Fast", type="url-test", proxies=Names, url=TestUrl, interval=Interval,
+                lazy=false, timeout=5000, tolerance=50 });
+            groups.Add(new {name="Balance", type="load-balance", strategy="consistent-hashing",
+                proxies=Names, url=TestUrl, interval=Interval, lazy=false, timeout=5000});
+            foreach (string n in Names) {
+                var order = new [] { n }.Concat(Names.Where(k => k != n)).ToArray();
+                groups.Add(new {name="Prefer"+n, type="fallback", proxies=order, url=TestUrl,
+                    interval=Interval, timeout=5000, lazy=false});
+            }
+            var rules = new List<string> {
+                "DOMAIN,localhost,DIRECT", "DOMAIN-SUFFIX,local,DIRECT",
+                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR6,::1/128,DIRECT,no-resolve",
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
+            };
+            int row = 0;
+            foreach (string line in (Rules ?? "").Split('\n')) {
+                row++;
+                if (line.Trim() == "" || line.TrimStart().StartsWith("#")) continue;
+                var fields = Regex.Split(line.Trim(), @"\s+");
+                string key = fields[0];
+                bool proc = key.StartsWith("@");
+                if (fields.Length != 2 || !Targets.Contains(fields[1]) ||
+                    !Regex.IsMatch(key, proc ? @"(?i)^@[a-z0-9_.+-]+\.exe$" : @"(?i)^[a-z0-9-]+(\.[a-z0-9-]+)*$"))
+                    throw new Exception("第 " + row + " 行规则无效。格式示例  chatgpt.com Phantom");
+                string dest = Names.Contains(fields[1]) ? "Prefer"+fields[1] : fields[1];
+                if (Mode == 0) rules.Add((proc ? "PROCESS-NAME," + key.Substring(1) : "DOMAIN-SUFFIX," + key) + "," + dest);
+            }
+            rules.Add("MATCH," + (smart?"AutoDirect":DefaultRoute()));
+            string json = Encode(new Dictionary<string,object> {
+                {"mixed-port", Port}, {"allow-lan", false}, {"bind-address","127.0.0.1"},
+                {"mode","rule"}, {"log-level","silent"}, {"find-process-mode","strict"},
+                {"profile", new Dictionary<string,bool>{{"store-selected",false}}},
+                {"proxies",proxies}, {"proxy-groups",groups}, {"rules",rules}
+            });
+            if (Encoding.UTF8.GetByteCount(json) > 21000) throw new Exception("配置过长，请精简分流规则。");
+            return json;
+        }
+        public string DefaultRoute() {
+            if (Mode == 2) return "Prefer" + Names[Preferred];
+            if (Mode == 3) return "Balance";
+            if (Mode == 4) return Names[Preferred];
+            return "Fast";
+        }
+    }
+}
