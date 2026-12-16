@@ -16,6 +16,9 @@ namespace ProxyHub {
     // Only unmatched TCP streams reach this adapter. Mihomo owns the public entry and
     // enforces explicit routing rules before it delegates a connection here.
     sealed class SmartRoute : IDisposable {
+        const int Chunk=65536;
+        static readonly System.ServiceModel.Channels.BufferManager buffers=
+            System.ServiceModel.Channels.BufferManager.CreateBufferManager(256*Chunk,Chunk);
         sealed class Decision {
             public IPAddress Address;
             public DateTime Until;
@@ -102,6 +105,7 @@ namespace ProxyHub {
                 source.NoDelay=true;
                 var input=source.GetStream();
                 bool direct=false;
+                var early=new ArraySegment<byte>();
                 using(var deadline=new Timer(_=>source.Close(),null,18000,Timeout.Infinite)) {
                     var greeting=await Read(input,2).ConfigureAwait(false);
                     if(greeting[0]!=5 || !(await Read(input,greeting[1]).ConfigureAwait(false)).Contains((byte)0))return;
@@ -118,14 +122,19 @@ namespace ProxyHub {
                     if(!cfg.UseSmart)return;
                     target=await ChooseDirect(host,port,cfg).ConfigureAwait(false);
                     direct=target!=null;
-                    if(!direct) target=await ViaProxy(host,port,cfg).ConfigureAwait(false);
-                    if(target==null || stopped)throw new IOException();
+                    if(!direct) {
+                        var tunnel=await ViaProxy(host,port,cfg).ConfigureAwait(false);
+                        target=tunnel.Item1;
+                        early=tunnel.Item2;
+                    }
+                    if(stopped)throw new IOException();
                     await Write(input,new byte[]{5,0,0,1,0,0,0,0,0,0}).ConfigureAwait(false);
                     ready=true;
                 }
                 if(direct)Interlocked.Increment(ref directCount);else Interlocked.Increment(ref proxyCount);
                 target.NoDelay=true;
                 var remote=target.GetStream();
+                if(early.Count>0)await input.WriteAsync(early.Array,early.Offset,early.Count).ConfigureAwait(false);
                 var up=Pump(input,remote,target,direct);
                 var down=Pump(remote,input,source,direct);
                 var first=await Task.WhenAny(up,down).ConfigureAwait(false);
@@ -144,13 +153,15 @@ namespace ProxyHub {
             client.GetStream().Write(new byte[]{5,1,0,1,0,0,0,0,0,0},0,10);
         }
         async Task Pump(Stream from,Stream to,TcpClient receiver,bool direct) {
-            byte[] buf=new byte[32768];
-            while(!stopped) {
-                int n=await from.ReadAsync(buf,0,buf.Length).ConfigureAwait(false);
-                if(n==0)break;
-                await to.WriteAsync(buf,0,n).ConfigureAwait(false);
-                if(direct)Interlocked.Add(ref directBytes,n);
-            }
+            var buf=buffers.TakeBuffer(Chunk);
+            try {
+                while(!stopped) {
+                    int n=await from.ReadAsync(buf,0,buf.Length).ConfigureAwait(false);
+                    if(n==0)break;
+                    await to.WriteAsync(buf,0,n).ConfigureAwait(false);
+                    if(direct)Interlocked.Add(ref directBytes,n);
+                }
+            } finally {buffers.ReturnBuffer(buf);}
             try {receiver.Client.Shutdown(SocketShutdown.Send);} catch(Exception){}
         }
 
@@ -176,7 +187,7 @@ namespace ProxyHub {
             IPAddress literal;
             bool numeric=IPAddress.TryParse(host,out literal);
             var ips=numeric?new[]{literal}:await Resolve(host).ConfigureAwait(false);
-            var ip=ips.OrderBy(x=>x.AddressFamily==AddressFamily.InterNetwork?0:1).FirstOrDefault();
+            var ip=ips.FirstOrDefault(x=>x.AddressFamily==AddressFamily.InterNetwork)??ips.FirstOrDefault();
             if(ip==null || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.Equals(IPAddress.Broadcast))return null;
             if(IPAddress.IsLoopback(ip) && (port==Port || port==cfg.Port || cfg.Ports.Contains(port)))
                 throw new InvalidOperationException("本机端口循环");
@@ -194,45 +205,70 @@ namespace ProxyHub {
         }
         async Task<TcpClient> ChooseDirect(string host,int port,Settings cfg) {
             string key=host+"|"+port;
+            Decision known;
+            if(cache.TryGetValue(key,out known) && known.Until>Now())
+                return await DialCached(key,known,port,cfg.DirectTimeout).ConfigureAwait(false);
+
+            // Serialize the first probe only. Existing destinations can open sockets concurrently.
             var gate=locks[(key.GetHashCode()&Int32.MaxValue)%locks.Length];
             if(!await gate.WaitAsync(cfg.DirectTimeout+500).ConfigureAwait(false))return null;
             try {
-                int revision=generation;
-                Decision known;
-                bool cached=cache.TryGetValue(key,out known) && known.Until>Now();
-                if(cached) {
-                    Interlocked.Increment(ref cacheHits);
-                    if(known.Address==null)return null;
-                }
-                var clock=System.Diagnostics.Stopwatch.StartNew();
-                TcpClient connection=null;
-                IPAddress ip=null;
-                try {
-                    if(cached)ip=known.Address;
-                    else {
-                        Interlocked.Increment(ref attempts);
+                if(!cache.TryGetValue(key,out known) || known.Until<=Now()) {
+                    int revision=generation;
+                    Interlocked.Increment(ref attempts);
+                    var clock=System.Diagnostics.Stopwatch.StartNew();
+                    TcpClient connection=null;
+                    IPAddress ip=null;
+                    try {
                         ip=await Limit(Probe(host,port,cfg.DirectTimeout,cfg),cfg.DirectTimeout).ConfigureAwait(false);
-                    }
-                    if(ip!=null && !stopped) {
                         int remaining=cfg.DirectTimeout-(int)clock.ElapsedMilliseconds;
-                        if(remaining>0) connection=await Dial(ip,port,remaining).ConfigureAwait(false);
+                        if(ip!=null && !stopped && remaining>0)connection=await Dial(ip,port,remaining).ConfigureAwait(false);
+                    } catch(InvalidOperationException){throw;}
+                    catch(Exception) {connection=null;}
+                    if(!stopped && revision==generation) {
+                        if(cache.Count>=2048)cache.Clear();
+                        cache[key]=new Decision {Address=connection==null?null:ip,Until=Now().AddMinutes(connection==null?2:15)};
                     }
-                } catch(InvalidOperationException){throw;}
-                catch(Exception) { connection=null; }
-                if(!stopped && revision==generation && (!cached || connection==null)) {
-                    if(cache.Count>=2048)cache.Clear();
-                    cache[key]=new Decision { Address=connection==null?null:ip,
-                        Until=Now().AddMinutes(connection==null?2:15) };
+                    return connection;
                 }
-                return connection;
             } finally {gate.Release();}
+            return await DialCached(key,known,port,cfg.DirectTimeout).ConfigureAwait(false);
+        }
+        async Task<TcpClient> DialCached(string key,Decision known,int port,int timeout) {
+            Interlocked.Increment(ref cacheHits);
+            if(known.Address==null || stopped)return null;
+            try {return await Dial(known.Address,port,timeout).ConfigureAwait(false);}
+            catch(SocketException) {}
+            catch(ObjectDisposedException) {}
+            cache.TryUpdate(key,new Decision{Until=Now().AddMinutes(2)},known);
+            return null;
+        }
+        // The upstream may send tunnel data in the same packet as the last header.
+        internal static async Task<ArraySegment<byte>> ReadConnect(Stream stream) {
+            var buf=new byte[8192];
+            int end=0;
+            for(int pos=0;pos<buf.Length;) {
+                int n=await stream.ReadAsync(buf,pos,buf.Length-pos).ConfigureAwait(false);
+                if(n==0)throw new EndOfStreamException();
+                int limit=pos+n;
+                for(;pos<limit;pos++) {
+                    end=(end<<8)|buf[pos];
+                    if(end!=0x0d0a0d0a)continue;
+                    if(pos<15 || !Encoding.ASCII.GetString(buf,0,12).StartsWith("HTTP/1.",StringComparison.Ordinal)
+                        || buf[8]!=' ' || buf[9]!='2' || buf[10]<'0' || buf[10]>'9' || buf[11]<'0' || buf[11]>'9')
+                        throw new IOException();
+                    return new ArraySegment<byte>(buf,pos+1,limit-pos-1);
+                }
+            }
+            throw new IOException("CONNECT header too large");
         }
         // Talk to an already configured loopback upstream, never to the system proxy.
-        async Task<TcpClient> ViaProxy(string host,int port,Settings cfg) {
+        async Task<Tuple<TcpClient,ArraySegment<byte>>> ViaProxy(string host,int port,Settings cfg) {
             foreach(int i in order) {
                 if(stopped || cfg.Ports[i]==Port || cfg.Ports[i]==cfg.Port)continue;
                 TcpClient tcp=null;
                 try {
+                    var early=new ArraySegment<byte>();
                     tcp=await Dial(IPAddress.Loopback,cfg.Ports[i],500).ConfigureAwait(false);
                     using(var timer=new Timer(_=>tcp.Close(),null,3500,Timeout.Infinite)) {
                         var stream=tcp.GetStream();
@@ -255,21 +291,13 @@ namespace ProxyHub {
                         } else {
                             string endpoint=(host.Contains(":")?"["+host+"]":host)+":"+port;
                             await Write(stream,Encoding.ASCII.GetBytes("CONNECT "+endpoint+" HTTP/1.1\r\nHost: "+endpoint+"\r\n\r\n")).ConfigureAwait(false);
-                            var line=new StringBuilder();
-                            int end=0;
-                            for(int j=0;j<8192;j++) {
-                                byte ch=(await Read(stream,1).ConfigureAwait(false))[0];
-                                if(line.Length<20)line.Append((char)ch);
-                                end=(end<<8)|ch;
-                                if(end==0x0d0a0d0a)break;
-                            }
-                            if(end!=0x0d0a0d0a || !line.ToString().StartsWith("HTTP/1.") || line.Length<12 || line[9]!='2')throw new IOException();
+                            early=await ReadConnect(stream).ConfigureAwait(false);
                         }
                     }
-                    return tcp;
+                    return Tuple.Create(tcp,early);
                 } catch(Exception) {if(tcp!=null)tcp.Close();}
             }
-            return null;
+            throw new IOException("没有可用的上游线路");
         }
         public void Dispose() {
             stopped=true;listener.Stop();

@@ -30,9 +30,21 @@ namespace ProxyHub {
         public int DirectTimeout=2000;
         [ScriptIgnore]
         public bool UseSmart {get{return Mode==0 && DirectFirst;}}
-        public static string Encode(object value) { return new JavaScriptSerializer().Serialize(value); }
-        public static T Decode<T>(string value) { return new JavaScriptSerializer().Deserialize<T>(value); }
-        public Settings Copy() { return Decode<Settings>(Encode(this)); }
+        [ThreadStatic] static JavaScriptSerializer json;
+        static JavaScriptSerializer Json {
+            get {
+                if (json == null) json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+                return json;
+            }
+        }
+        public static string Encode(object value) { return Json.Serialize(value); }
+        public static T Decode<T>(string value) { return Json.Deserialize<T>(value); }
+        public Settings Copy() {
+            var copy=(Settings)MemberwiseClone();
+            copy.Ports=(int[])Ports.Clone();
+            copy.Protocols=(string[])Protocols.Clone();
+            return copy;
+        }
 
         public static Settings Load(string file) {
             if(!File.Exists(file)) return new Settings();

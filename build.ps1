@@ -16,7 +16,7 @@ try {
     $output = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
     $options = @(
         '/nologo', '/codepage:65001', '/optimize+', '/platform:x64',
-        '/r:System.Web.Extensions.dll', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',
+        '/r:System.Web.Extensions.dll', '/r:System.ServiceModel.dll', '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',
         '/win32icon:assets\amber.ico', '/resource:assets\proxy-hub.ico,light.ico',
         '/win32manifest:src\proxy-hub.manifest'
     )

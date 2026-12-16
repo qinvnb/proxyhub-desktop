@@ -92,7 +92,7 @@ namespace ProxyHub {
             } catch { Dispose(); throw; }
         }
         // HTTP/1.0 with connection close keeps replies bounded and avoids a TCP management listener.
-        Map Request(string verb, string path, string body=null,int timeout=2500) {
+        string RequestRaw(string verb, string path, string body=null,int timeout=2500) {
             using (var s = new NamedPipeClientStream(".",pipe,PipeDirection.InOut,PipeOptions.Asynchronous)) {
                 s.Connect(timeout);
                 using (var timer = new Timer(_ => s.Dispose(),null,timeout,Timeout.Infinite)) {
@@ -100,17 +100,121 @@ namespace ProxyHub {
                     byte[] header = Encoding.ASCII.GetBytes(verb+" "+path+" HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "+data.Length+"\r\n\r\n");
                     s.Write(header,0,header.Length);
                     if(data.Length>0) s.Write(data,0,data.Length);
-                    using (var reader = new StreamReader(s,Encoding.UTF8)) {
+                    using (var reader = new StreamReader(s,Encoding.UTF8,false,8192)) {
                         string status = reader.ReadLine();
-                        if (status==null || !status.StartsWith("HTTP/1.") || status[9]!='2')
+                        if (status==null || status.Length<12 || !status.StartsWith("HTTP/1.") || status[9]!='2')
                             throw new IOException("Mihomo 未接受请求 " + path.Split('?')[0]);
                         string line;
                         while ((line=reader.ReadLine())!=null && line.Length>0) {}
-                        string json = reader.ReadToEnd();
-                        return String.IsNullOrWhiteSpace(json) ? new Map() : Settings.Decode<Map>(json);
+                        return reader.ReadToEnd();
                     }
                 }
             }
+        }
+        Map Request(string verb, string path, string body=null,int timeout=2500) {
+            string json = RequestRaw(verb, path, body, timeout);
+            return String.IsNullOrWhiteSpace(json) ? new Map() : Settings.Decode<Map>(json);
+        }
+        internal static bool TryParseConnections(string json, out long up, out long down, out int count) {
+            up = 0; down = 0; count = 0;
+            if (String.IsNullOrEmpty(json)) return false;
+            bool gotUp = false, gotDown = false, gotConns = false;
+            int i = 0, len = json.Length, depth = 0;
+            while (i < len) {
+                char ch = json[i];
+                if (ch == '{') { depth++; i++; continue; }
+                if (ch == '}') { depth--; i++; continue; }
+                if (ch == '"') {
+                    int keyStart = i + 1;
+                    i = SkipJsonString(json, i);
+                    if (i < 0) return false;
+                    int keyLen = i - 1 - keyStart;
+                    if (depth == 1) {
+                        int p = i;
+                        while (p < len && char.IsWhiteSpace(json[p])) p++;
+                        if (p < len && json[p] == ':') {
+                            p++;
+                            while (p < len && char.IsWhiteSpace(json[p])) p++;
+                            if (keyLen == 11 && String.CompareOrdinal(json, keyStart, "uploadTotal", 0, 11) == 0) {
+                                if (!TryReadJsonLong(json, ref p, out up)) return false;
+                                gotUp = true; i = p; continue;
+                            }
+                            if (keyLen == 13 && String.CompareOrdinal(json, keyStart, "downloadTotal", 0, 13) == 0) {
+                                if (!TryReadJsonLong(json, ref p, out down)) return false;
+                                gotDown = true; i = p; continue;
+                            }
+                            if (keyLen == 11 && String.CompareOrdinal(json, keyStart, "connections", 0, 11) == 0) {
+                                if (p + 4 <= len && String.CompareOrdinal(json, p, "null", 0, 4) == 0) {
+                                    count = 0; gotConns = true; i = p + 4; continue;
+                                }
+                                if (p < len && json[p] == '[') {
+                                    if (!TryCountJsonArrayObjects(json, ref p, out count)) return false;
+                                    gotConns = true; i = p; continue;
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                i++;
+            }
+            return gotUp && gotDown && gotConns;
+        }
+        static int SkipJsonString(string s, int quoteIndex) {
+            int i = quoteIndex + 1, len = s.Length;
+            while (i < len) {
+                char c = s[i++];
+                if (c == '\\') { if (i >= len) return -1; i++; }
+                else if (c == '"') return i;
+            }
+            return -1;
+        }
+        static bool TryReadJsonLong(string s, ref int pos, out long val) {
+            val = 0;
+            int len = s.Length;
+            if (pos >= len) return false;
+            bool neg = false;
+            if (s[pos] == '-') { neg = true; pos++; }
+            if (pos >= len || s[pos] < '0' || s[pos] > '9') return false;
+            long acc = 0;
+            while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
+                acc = acc * 10 + (s[pos] - '0');
+                pos++;
+            }
+            val = neg ? -acc : acc;
+            return true;
+        }
+        static bool TryCountJsonArrayObjects(string s, ref int pos, out int count) {
+            count = 0;
+            int len = s.Length;
+            if (pos >= len || s[pos] != '[') return false;
+            pos++;
+            int arrDepth = 1, objDepth = 0;
+            while (pos < len) {
+                char c = s[pos];
+                if (c == '"') {
+                    pos = SkipJsonString(s, pos);
+                    if (pos < 0) return false;
+                    continue;
+                }
+                if (c == '{') {
+                    if (arrDepth == 1 && objDepth == 0) count++;
+                    objDepth++;
+                } else if (c == '}') {
+                    objDepth--;
+                    if (objDepth < 0) return false;
+                } else if (c == '[') {
+                    arrDepth++;
+                } else if (c == ']') {
+                    arrDepth--;
+                    pos++;
+                    if (arrDepth == 0) return objDepth == 0;
+                    continue;
+                }
+                pos++;
+            }
+            return false;
         }
         public void Reload(Settings settings) {
             Request("PUT","/configs?force=true",Settings.Encode(new {payload=settings.Config(Smart.Port)}),6000);
@@ -144,6 +248,7 @@ namespace ProxyHub {
         }
         public State Read() {
             var result = new State();
+            var connTask = Task.Run(() => RequestRaw("GET","/connections"));
             var nodes = (Map)Request("GET","/proxies")["proxies"];
             for(int i=0;i<3;i++) {
                 string key=Settings.Names[i];
@@ -153,10 +258,13 @@ namespace ProxyHub {
                 result.Preferred[i]=(string)((Map)nodes["Prefer"+key])["now"];
             }
             result.Fast=(string)((Map)nodes["Fast"])["now"];
-            var stats=Request("GET","/connections");
-            result.Up=Convert.ToInt64(stats["uploadTotal"]);
-            result.Down=Convert.ToInt64(stats["downloadTotal"]);
-            result.Connections=stats["connections"]==null?0:((System.Collections.IList)stats["connections"]).Count;
+            string connJson = connTask.GetAwaiter().GetResult();
+            if(!TryParseConnections(connJson, out result.Up, out result.Down, out result.Connections)) {
+                var stats=String.IsNullOrWhiteSpace(connJson) ? new Map() : Settings.Decode<Map>(connJson);
+                result.Up=Convert.ToInt64(stats["uploadTotal"]);
+                result.Down=Convert.ToInt64(stats["downloadTotal"]);
+                result.Connections=stats["connections"]==null?0:((System.Collections.IList)stats["connections"]).Count;
+            }
             Smart.Update(result);
             return result;
         }

@@ -14,6 +14,7 @@ namespace ProxyHub {
         public volatile bool Online = true;
         public int Hits;
         public int Delay=25;
+        public volatile byte[] Payload;
         public Stub() {
             listener.Start();
             Port=((IPEndPoint)listener.LocalEndpoint).Port;
@@ -39,8 +40,11 @@ namespace ProxyHub {
                                 while (!String.IsNullOrEmpty(header=reader.ReadLine())) first+=" "+header;
                                 Thread.Sleep(Delay);
                                 if (first.Contains("probe.invalid")) Interlocked.Increment(ref Hits);
-                                var bytes=Encoding.ASCII.GetBytes("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                                var data=Payload;
+                                var response=data==null?"204 No Content":"200 OK\r\nContent-Length: "+data.Length;
+                                var bytes=Encoding.ASCII.GetBytes("HTTP/1.1 "+response+"\r\nConnection: close\r\n\r\n");
                                 stream.Write(bytes,0,bytes.Length);
+                                if(data!=null)stream.Write(data,0,data.Length);
                             } } catch (IOException) {}
                         });
                     } catch { return; }
@@ -82,6 +86,32 @@ namespace ProxyHub {
                 Check(toggle.Checked==original,"clean WM_PAINT "+toggle.Text);
             }
         }
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool GetUpdateRect(IntPtr window, IntPtr rect, bool erase);
+        static void CheckThemeFrames(Desk desk) {
+            var button=desk.Controls.OfType<ActionButton>().Single(b=>b.Symbol==Glyph.Theme);
+            var controls=desk.Controls.Cast<System.Windows.Forms.Control>().Where(c=>c.Visible).ToArray();
+            var bounds=controls.Select(c=>c.Bounds).ToArray();
+            var times=new long[12];
+            for(int i=0;i<times.Length;i++) {
+                bool previous=desk.Amber;
+                var elapsed=System.Diagnostics.Stopwatch.StartNew();
+                button.PerformClick();
+                times[i]=elapsed.ElapsedMilliseconds;
+                // No message pump or DrawToBitmap before this check. A deferred
+                // child paint could otherwise leave the old theme on screen.
+                if(desk.Amber==previous || button.Text!=(desk.Amber?"浅色":"深色"))
+                    throw new Exception("Theme did not change");
+                foreach(var c in controls)
+                    if(GetUpdateRect(c.Handle,IntPtr.Zero,false))
+                        throw new Exception("Deferred theme paint: "+c.GetType().Name+" "+c.Text);
+                if(!bounds.SequenceEqual(controls.Select(c=>c.Bounds)))
+                    throw new Exception("Theme changed layout");
+            }
+            Array.Sort(times);
+            Console.WriteLine("Theme switch incl. persistence, ms: "+String.Join(",",times));
+            Check(true,"12 consecutive theme switches with all dashboard children painted");
+        }
         static void CheckLayout(Surface form,int dpi,string folder) {
             var controls=form.Controls.Cast<System.Windows.Forms.Control>().ToArray();
             var bounds=controls.Select(c=>c.Bounds).ToArray();
@@ -115,6 +145,56 @@ namespace ProxyHub {
                 form.DrawToBitmap(bmp,form.ClientRectangle);
                 bmp.Save(Path.Combine(folder,name+".png"),System.Drawing.Imaging.ImageFormat.Png);
             }
+        }
+        sealed class SplitHeader : MemoryStream {
+            public SplitHeader(byte[] data):base(data) {}
+            public override Task<int> ReadAsync(byte[] data,int offset,int count,CancellationToken cancel) {
+                return base.ReadAsync(data,offset,Math.Min(count,3),cancel);
+            }
+        }
+        static void CheckFastPaths() {
+            var cfg=new Settings();
+            var other=cfg.Copy();
+            other.Ports[0]=1;other.Protocols[0]="socks5";
+            Check(cfg.Ports[0]!=1 && cfg.Protocols[0]=="http" && cfg.Rules==other.Rules,"settings copy isolation");
+            var local=new TcpListener(IPAddress.Loopback,0);
+            var any=new TcpListener(IPAddress.Any,0);
+            try {
+                local.Start();any.Start();
+                var ports=new[]{((IPEndPoint)local.LocalEndpoint).Port,((IPEndPoint)any.LocalEndpoint).Port};
+                Check(Peer.Listening(ports).All(found=>found) && !local.Pending() && !any.Pending(),"passive listener detection");
+                any.Stop();
+                Check(Peer.Listening(ports).SequenceEqual(new[]{true,false}),"listener disappears");
+            } finally {local.Stop();any.Stop();}
+            if(Socket.OSSupportsIPv6) {
+                var dual=new TcpListener(IPAddress.IPv6Any,0);
+                try {
+                    dual.Server.DualMode=true;dual.Start();
+                    Check(Peer.Listening(new[]{((IPEndPoint)dual.LocalEndpoint).Port})[0],"dual-stack listener");
+                } finally {dual.Stop();}
+            }
+            const string ok="HTTP/1.1 200 OK\r\nX-Test: data\r\n\r\n";
+            using(var input=new MemoryStream(Encoding.ASCII.GetBytes(ok+"early data"))) {
+                var extra=SmartRoute.ReadConnect(input).GetAwaiter().GetResult();
+                Check(Encoding.ASCII.GetString(extra.Array,extra.Offset,extra.Count)=="early data","preserve coalesced tunnel bytes");
+            }
+            using(var input=new SplitHeader(Encoding.ASCII.GetBytes(ok+"payload"))) {
+                var extra=SmartRoute.ReadConnect(input).GetAwaiter().GetResult();
+                string prefix=Encoding.ASCII.GetString(extra.Array,extra.Offset,extra.Count);
+                Check(prefix+new StreamReader(input).ReadToEnd()=="payload","CONNECT terminator split across reads");
+            }
+            foreach(var invalid in new[]{"HTTP/1.1 403 Forbidden\r\n\r\n",ok.TrimEnd(),ok.Replace("data",new string('x',8192))}) {
+                bool rejected=false;
+                try {using(var input=new MemoryStream(Encoding.ASCII.GetBytes(invalid)))SmartRoute.ReadConnect(input).GetAwaiter().GetResult();}
+                catch(IOException){rejected=true;}
+                Check(rejected,"reject invalid CONNECT response");
+            }
+            long up,down; int connCount;
+            Check(Engine.TryParseConnections("{\"uploadTotal\":1234,\"downloadTotal\":5678,\"connections\":null}",out up,out down,out connCount)
+                && up==1234 && down==5678 && connCount==0,"fast connections parser null list");
+            string sampleConn="{\"downloadTotal\":9001,\"uploadTotal\":420,\"connections\":[{\"id\":\"1\",\"metadata\":{\"host\":\"a{b}c\\\"d\"},\"chains\":[\"Fast\"]},{\"id\":\"2\",\"metadata\":{\"host\":\"x.com\"}}]}";
+            Check(Engine.TryParseConnections(sampleConn,out up,out down,out connCount)
+                && up==420 && down==9001 && connCount==2,"fast connections parser nested strings");
         }
         static void CheckMigration(string dir) {
             string file=Path.Combine(dir,"legacy.json");
@@ -161,6 +241,8 @@ namespace ProxyHub {
                 Probe(cfg.Port,"site.invalid:"+origin.Port);
                 var online=e.Read();
                 Check(online.DirectCount==before.DirectCount+2 && online.DirectBytes>0 && lookups==1 && online.CacheHits>before.CacheHits,"direct first and positive cache");
+                Parallel.For(0,8,new ParallelOptions{MaxDegreeOfParallelism=4},i=>Probe(cfg.Port,"site.invalid:"+origin.Port));
+                Check(lookups==1 && e.Read().DirectCount==online.DirectCount+8,"concurrent direct cache hits");
                 Probe(cfg.Port,"slow.invalid");
                 Probe(cfg.Port,"slow.invalid");
                 var failed=e.Read();
@@ -175,6 +257,14 @@ namespace ProxyHub {
                 Check(e.Read().Cached==0,"clear volatile cache");
                 Probe(cfg.Port,"site.invalid:"+origin.Port);
                 Check(lookups==4,"fresh resolution after reset");
+                var payload=new byte[1024*1024+17];
+                new Random(7).NextBytes(payload);
+                origin.Payload=payload;
+                using(var web=new WebClient {Proxy=new WebProxy("127.0.0.1",cfg.Port)}) {
+                    var received=web.DownloadData("http://site.invalid:"+origin.Port+"/data");
+                    Check(received.SequenceEqual(payload),"full 1 MiB + 17 byte transfer across reused buffers");
+                }
+                origin.Payload=null;
                 cfg.DirectFirst=false;e.Reload(cfg);
                 Probe(cfg.Port,"site.invalid:"+origin.Port);
                 Check(lookups==4,"disable direct first");
@@ -206,6 +296,7 @@ namespace ProxyHub {
             var registry=Microsoft.Win32.Registry.CurrentUser;
             try {
                 registry.CreateSubKey(desktopKey).Dispose();
+                CheckFastPaths();
                 using(var a=new Stub()) using(var b=new Stub()) using(var c=new Stub()) using(var e=new Engine()) {
                     var cfg=new Settings {Ports=new[]{a.Port,b.Port,c.Port}, Protocols=new[]{"http","http","http"},
                         TestUrl="http://test.invalid/ok",Rules="probe.invalid Clash",Port=25741};
@@ -289,12 +380,19 @@ namespace ProxyHub {
                         if(err!=null) Console.WriteLine(err.StackTrace);
                     };
                     System.Windows.Forms.Application.EnableVisualStyles();
-                    SynchronizationContext.SetSynchronizationContext(new System.Windows.Forms.WindowsFormsSynchronizationContext());
+                    System.Windows.Forms.Control.CheckForIllegalCrossThreadCalls=true;
                     Check(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),new IntPtr(-4)),"per monitor DPI v2 process");
                     var held=new TcpListener(IPAddress.Loopback,initial.Port);
                     held.ExclusiveAddressUse=true;
                     held.Start();
                     using(var d=new Desk(folder,false,desktopKey)) using(var opt=new Options(initial)) {
+                        using(var num=new ThemeNumber {Minimum=15,Maximum=3600,Value=99999})
+                        using(var inp=new ThemeInput {Text="https://example.com/204"}) {
+                            Check(num.Value==3600,"ThemeNumber clamps above max");
+                            num.Value=1;
+                            Check(num.Value==15,"ThemeNumber clamps below min");
+                            Check(inp.Text=="https://example.com/204","ThemeInput text roundtrip");
+                        }
                         foreach(var form in new System.Windows.Forms.Form[]{d,opt}) {
                             form.ShowInTaskbar=false;
                             form.StartPosition=System.Windows.Forms.FormStartPosition.Manual;
@@ -329,6 +427,7 @@ namespace ProxyHub {
                         d.Controls.OfType<System.Windows.Forms.Button>().First(bn=>bn.Text=="深色").PerformClick();
                         Check(d.Amber && Appearance.Read(folder) && File.ReadAllText(Path.Combine(folder,"settings.json"))==original,"persist amber without network settings writes");
                         CheckSwitches(d);
+                        CheckThemeFrames(d);
                         Probe(initial.Port,"probe.invalid");
                         Check(d.Controls.OfType<System.Windows.Forms.Button>().First(bn=>bn.Text=="智能分流").BackColor==Surface.Orange,"selected mode preserved");
                         var compact=d.FitDpi(144,new System.Drawing.Size(1366,728));
@@ -356,9 +455,12 @@ namespace ProxyHub {
                         Check(!d.Visible && !d.IsDisposed,"close to tray");
                         Probe(initial.Port,"probe.invalid");
                         Check(true,"entry still routes from tray");
-                        Console.WriteLine("closing main");
+                        d.Show();
+                        var speed=d.Controls.OfType<ActionButton>().Single(btn=>btn.Symbol==Glyph.Speed);
+                        speed.PerformClick();
+                        Check(!speed.Enabled,"speed test started");
                         d.Quit();
-                        Console.WriteLine("quit requested");
+                        Check(!d.IsDisposed,"exit waits for in-flight test");
                         for(int i=0;!d.IsDisposed && i<140;i++){System.Windows.Forms.Application.DoEvents();Thread.Sleep(50);}
                         Check(d.IsDisposed && Engine.PortAvailable(initial.Port),"desktop shutdown after entry test");
                     }

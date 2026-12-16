@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -16,31 +17,53 @@ namespace ProxyHub {
     // the caption and the rest of the header share one theme and one pixel grid.
     sealed class CaptionButton : Button {
         internal readonly bool CloseAction;
-        bool hovered;
+        bool hover, pressed;
         public CaptionButton(bool close) {
             CloseAction=close;
             AccessibleName=close?"关闭":"最小化";
+            Font=new Font(Surface.IconFontName,9f);
+            Text=close?"\uE8BB":"\uE921";
             FlatStyle=FlatStyle.Flat;
             FlatAppearance.BorderSize=0;
             UseVisualStyleBackColor=false;
             DoubleBuffered=true;
+            Cursor=Cursors.Hand;
+            if(close)FlatAppearance.MouseOverBackColor=Color.FromArgb(220,53,69);
         }
-        protected override void OnMouseEnter(EventArgs e){hovered=true;Invalidate();base.OnMouseEnter(e);}
-        protected override void OnMouseLeave(EventArgs e){hovered=false;Invalidate();base.OnMouseLeave(e);}
+        protected override void OnMouseEnter(EventArgs e){hover=true;base.OnMouseEnter(e);Invalidate();}
+        protected override void OnMouseLeave(EventArgs e){hover=false;base.OnMouseLeave(e);Invalidate();}
+        protected override void OnMouseDown(MouseEventArgs e){pressed=e.Button==MouseButtons.Left;base.OnMouseDown(e);Invalidate();}
+        protected override void OnMouseUp(MouseEventArgs e){pressed=false;base.OnMouseUp(e);Invalidate();}
+        protected override void OnMouseCaptureChanged(EventArgs e){pressed=false;base.OnMouseCaptureChanged(e);Invalidate();}
         protected override void OnPaint(PaintEventArgs e) {
+            var g=e.Graphics;
+            g.Clear(BackColor);
+            var form=FindForm() as Surface;
+            bool amber=form==null || form.Amber;
             Color fill=BackColor;
-            if(hovered) fill=CloseAction?Color.FromArgb(196,43,28):ControlPaint.Light(BackColor,.16f);
-            e.Graphics.Clear(fill);
-            int x=Width/2,y=Height/2,r=Math.Max(4,Height/6);
-            using(var p=new Pen(hovered && CloseAction?Color.White:ForeColor,Math.Max(1,Height/22f))) {
-                if(CloseAction) {
-                    e.Graphics.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    e.Graphics.DrawLine(p,x-r,y-r,x+r,y+r);
-                    e.Graphics.DrawLine(p,x+r,y-r,x-r,y+r);
-                } else e.Graphics.DrawLine(p,x-r,y,x+r,y);
+            if(hover || pressed) {
+                if(CloseAction) fill=pressed?Color.FromArgb(192,38,52):Color.FromArgb(220,53,69);
+                else fill=amber?(pressed?Color.FromArgb(48,56,74):Color.FromArgb(36,43,58)):
+                    (pressed?Color.FromArgb(215,224,236):Color.FromArgb(230,236,245));
             }
-            if(Focused && ShowFocusCues)
-                ControlPaint.DrawFocusRectangle(e.Graphics,Rectangle.Inflate(ClientRectangle,-3,-3),ForeColor,fill);
+            if(hover || pressed) {
+                var r=new Rectangle(3,3,Width-6,Height-6);
+                ActionButton.Panel(g,r,Math.Max(4,Height/5),fill,fill);
+            }
+            Color fg=(CloseAction && (hover || pressed))?Color.White:ForeColor;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            float cx=Width/2f, cy=Height/2f;
+            float half=Math.Max(4f,Height*0.145f);
+            using(var pen=new Pen(fg,Math.Max(1.35f,Height/22f))) {
+                pen.StartCap=LineCap.Round;
+                pen.EndCap=LineCap.Round;
+                if(CloseAction) {
+                    g.DrawLine(pen,cx-half,cy-half,cx+half,cy+half);
+                    g.DrawLine(pen,cx+half,cy-half,cx-half,cy+half);
+                } else {
+                    g.DrawLine(pen,cx-half,cy,cx+half,cy);
+                }
+            }
         }
     }
 
@@ -54,9 +77,14 @@ namespace ProxyHub {
         protected override CreateParams CreateParams {
             get {
                 var p=base.CreateParams;
-                const int SysMenu=0x80000, MinBox=0x20000;
+                const int SysMenu=0x80000, MinBox=0x20000, DropShadow=0x20000;
+                // Buffer the dashboard and its native child windows as one frame.
+                // Leave the settings editor's native text fields uncomposited.
+                const int WS_EX_COMPOSITED=0x02000000;
+                if(this is Desk)p.ExStyle|=WS_EX_COMPOSITED;
                 p.Style|=SysMenu;
                 if(MinimizeBox)p.Style|=MinBox;
+                p.ClassStyle|=DropShadow;
                 return p;
             }
         }

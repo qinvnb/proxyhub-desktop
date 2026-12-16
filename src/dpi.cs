@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -10,15 +11,33 @@ namespace ProxyHub {
         [StructLayout(LayoutKind.Sequential)]
         struct WindowRect { public int Left,Top,Right,Bottom; }
 
+        internal static readonly string IconFontName = DetectFont("Segoe Fluent Icons", "Segoe MDL2 Assets");
+        internal static readonly string MonoFontName = DetectFont("Cascadia Mono", "Consolas");
+        static string DetectFont(string preferred, string fallback) {
+            try {
+                using (var fc = new InstalledFontCollection()) {
+                    foreach (var f in fc.Families)
+                        if (String.Equals(f.Name, preferred, StringComparison.OrdinalIgnoreCase)) return f.Name;
+                }
+            } catch {}
+            return fallback;
+        }
+
         readonly Size designSize;
         readonly Dictionary<Control,Rectangle> layout=new Dictionary<Control,Rectangle>();
         readonly Dictionary<Control,Font> designFonts=new Dictionary<Control,Font>();
         readonly List<Font> scaledFonts=new List<Font>();
+        Bitmap bgCache;
+        bool bgCacheAmber;
+        internal Font Icons {get; private set;}
         int dpi=96;
         bool initialized,scaling;
-        int Px(int value) {return (value*dpi+48)/96;}
+        internal int Px(int value) {return (value*dpi+48)/96;}
         Rectangle Pixels(Rectangle r) {
             return Rectangle.FromLTRB(Px(r.Left),Px(r.Top),Px(r.Right),Px(r.Bottom));
+        }
+        internal void InvalidateBackgroundCache() {
+            if (bgCache != null) { bgCache.Dispose(); bgCache = null; }
         }
 
         // Always start from logical coordinates, including after switching back to a previous screen.
@@ -32,8 +51,11 @@ namespace ProxyHub {
                     initialized=true;
                 }
                 dpi=newDpi;
+                InvalidateBackgroundCache();
                 var old=scaledFonts.ToArray();
                 scaledFonts.Clear();
+                Icons=new Font(IconFontName,Px(16),FontStyle.Regular,GraphicsUnit.Pixel);
+                scaledFonts.Add(Icons);
                 var fonts=new Dictionary<Font,Font>();
                 ClientSize=new Size(Px(designSize.Width),Px(designSize.Height));
                 foreach(var pair in layout) {
@@ -86,6 +108,7 @@ namespace ProxyHub {
         protected override void Dispose(bool disposing) {
             base.Dispose(disposing);
             if(disposing) {
+                InvalidateBackgroundCache();
                 foreach(var font in scaledFonts) font.Dispose();
                 scaledFonts.Clear();
             }

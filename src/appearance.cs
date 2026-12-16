@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -16,18 +15,29 @@ namespace ProxyHub {
         }
     }
 
-    // Text is drawn at the monitor's pixel density, including the badge.
+    // Text is drawn at the monitor's pixel density, including the wordmark.
     sealed class Wordmark : Control {
         public bool Amber;
+        Font smallFont;
         public Wordmark() {
             SetStyle(ControlStyles.OptimizedDoubleBuffer|ControlStyles.UserPaint,true);
             AccessibleName=Brand.Name;
             TabStop=false;
         }
+        protected override void OnFontChanged(EventArgs e) {
+            base.OnFontChanged(e);
+            if(smallFont!=null) smallFont.Dispose();
+            smallFont=new Font("Segoe UI",Math.Max(8f,Font.Height*.50f),FontStyle.Regular,GraphicsUnit.Pixel);
+        }
+        protected override void Dispose(bool disposing) {
+            if(disposing && smallFont!=null) { smallFont.Dispose(); smallFont=null; }
+            base.Dispose(disposing);
+        }
         protected override void OnPaint(PaintEventArgs e) {
             var g=e.Graphics;
+            g.Clear(BackColor);
             var fmt=TextFormatFlags.NoPadding|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine;
-            const string prefix="Proxy";
+            const string prefix="ProxyHub";
             int pad=Math.Max(2,Font.Height/9);
             int iconSize=(int)(Font.Height*.79);
             var form=FindForm();
@@ -36,37 +46,66 @@ namespace ProxyHub {
             int start=iconSize+pad*3;
             TextRenderer.DrawText(g,prefix,Font,new Rectangle(start,0,Width-start,Height),ForeColor,fmt);
             int end=start+TextRenderer.MeasureText(g,prefix,Font,Size.Empty,fmt).Width;
-            end=DrawBadge(g,fmt,end+pad,pad);
             int suffix=end+pad*3;
-            using(var small=new Font("Segoe UI",Font.Height*.52f,FontStyle.Regular,GraphicsUnit.Pixel)) {
-                TextRenderer.DrawText(g,"Desktop",small,new Rectangle(suffix,pad,Width-suffix,Height),
+            if(smallFont!=null) {
+                TextRenderer.DrawText(g,"Desktop",smallFont,new Rectangle(suffix,pad,Width-suffix,Height),
                     Amber?Surface.Hint:Surface.Muted,fmt);
             }
-        }
-        int DrawBadge(Graphics g,TextFormatFlags fmt,int left,int pad) {
-            int width=TextRenderer.MeasureText(g,"Hub",Font,Size.Empty,fmt).Width+2*pad;
-            int h=Math.Min(Height-2,Font.Height+pad/2);
-            var box=new Rectangle(left,(Height-h)/2,width,h);
-            var fill=Amber?Surface.Orange:Surface.Sea;
-            ActionButton.Panel(g,box,pad,fill,fill);
-            TextRenderer.DrawText(g,"Hub",Font,box,Amber?Color.Black:Color.White,fmt|TextFormatFlags.HorizontalCenter);
-            return box.Right;
         }
     }
 
     sealed class ThemeCheck : CheckBox {
         public bool Amber;
-        public ThemeCheck(){Cursor=Cursors.Hand;DoubleBuffered=true;}
+        float knobT;
+        bool initialized;
+        readonly Func<bool> animStep;
+        public ThemeCheck(){
+            Cursor=Cursors.Hand;
+            DoubleBuffered=true;
+            animStep=TickKnob;
+        }
+        bool TickKnob() {
+            if(IsDisposed || Disposing) return false;
+            float target=Checked?1f:0f;
+            float delta=target-knobT;
+            if(Math.Abs(delta)<0.04f) {
+                knobT=target;
+                Invalidate();
+                return false;
+            }
+            knobT+=delta*0.36f;
+            Invalidate();
+            return true;
+        }
+        protected override void OnCheckedChanged(EventArgs e) {
+            base.OnCheckedChanged(e);
+            if(!initialized || !IsHandleCreated || !Visible) {
+                initialized=true;
+                knobT=Checked?1f:0f;
+                Invalidate();
+            } else {
+                UiAnimator.Run(animStep);
+            }
+        }
         protected override void OnPaint(PaintEventArgs e) {
             // CheckBox is opaque. WinForms can reuse the previous button's buffer.
+            // Keep all drawing >= y=4 so top pixel row stays pure BackColor.
             var g=e.Graphics;
             g.Clear(BackColor);
             int h=Math.Max(12,Height*3/5), w=h*2, y=(Height-h)/2, pad=Math.Max(2,h/7);
             var muted=Amber?Surface.Hint:Surface.Muted;
-            var track=Enabled && Checked?(Amber?Surface.Orange:Surface.Sea):(Amber?Surface.Edge:Surface.LightEdge);
-            ActionButton.Panel(g,new Rectangle(0,y,w,h),(h-1)/2,track,track);
+            Color offTrack=Amber?Color.FromArgb(52,61,78):Color.FromArgb(196,207,220);
+            Color onTrack=Amber?Surface.Orange:Surface.Sea;
+            Color track=Enabled?UiAnimator.Blend(offTrack,onTrack,knobT):offTrack;
+            Color border=Enabled && Checked?track:(Amber?Surface.Edge:Surface.LightEdge);
+            ActionButton.Panel(g,new Rectangle(0,y,w,h),(h-1)/2,track,border);
+            int d=h-2*pad-1;
+            float kx=pad+(w-h)*knobT;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var shadow=new SolidBrush(Color.FromArgb(40,0,0,0)))
+                g.FillEllipse(shadow,kx,y+pad+1,d,d);
             using(var knob=new SolidBrush(Checked && Enabled && Amber?Surface.Header:Color.White))
-                g.FillEllipse(knob,(Checked?w-h:0)+pad,y+pad,h-2*pad-1,h-2*pad-1);
+                g.FillEllipse(knob,kx,y+pad,d,d);
             int x=w+h/2;
             TextRenderer.DrawText(g,Text,Font,new Rectangle(x,0,Width-x,Height),Enabled?ForeColor:muted,
                 TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPadding);
@@ -78,18 +117,23 @@ namespace ProxyHub {
     // after Windows handles input, leaving keyboard and dropdown behaviour intact.
     sealed class ThemeCombo : ComboBox {
         internal bool Amber;
-        public ThemeCombo() {DrawMode=DrawMode.OwnerDrawFixed;}
+        internal Color Surround;
+        bool hover;
+        public ThemeCombo() {DrawMode=DrawMode.OwnerDrawFixed;Cursor=Cursors.Hand;}
+        protected override void OnMouseEnter(EventArgs e){hover=true;base.OnMouseEnter(e);Invalidate();}
+        protected override void OnMouseLeave(EventArgs e){hover=false;base.OnMouseLeave(e);Invalidate();}
         protected override void OnFontChanged(EventArgs e) {
             base.OnFontChanged(e);
-            ItemHeight=Font.Height+4;
+            ItemHeight=Font.Height+6;
         }
         protected override void OnDrawItem(DrawItemEventArgs e) {
             if(e.Index<0)return;
             bool selected=(e.State & DrawItemState.Selected)!=0;
-            Color bg=selected?(Amber?Surface.Orange:Surface.Sea):BackColor;
-            Color fg=selected?(Amber?Color.Black:Color.White):ForeColor;
+            Color bg=selected?(Amber?Surface.Orange:Surface.Sea):(Amber?Surface.Card:Color.White);
+            Color fg=selected?(Amber?Color.Black:Color.White):(Amber?Surface.TextMain:Surface.Ink);
             using(var b=new SolidBrush(bg))e.Graphics.FillRectangle(b,e.Bounds);
-            TextRenderer.DrawText(e.Graphics,GetItemText(Items[e.Index]),Font,e.Bounds,fg,
+            var textRect=new Rectangle(e.Bounds.X+6,e.Bounds.Y,Math.Max(1,e.Bounds.Width-12),e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics,GetItemText(Items[e.Index]),Font,textRect,fg,
                 TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis);
             e.DrawFocusRectangle();
         }
@@ -99,13 +143,18 @@ namespace ProxyHub {
             using(var g=m.Msg==15||m.WParam==IntPtr.Zero?CreateGraphics():Graphics.FromHdc(m.WParam)) {
                 int w=ClientSize.Width,h=ClientSize.Height;
                 if(w<12 || h<10)return;
+                Color surround=Surround.IsEmpty?BackColor:Surround;
+                using(var sb=new SolidBrush(surround)) g.FillRectangle(sb,ClientRectangle);
                 var fg=Enabled?ForeColor:Amber?Surface.Hint:Surface.Muted;
-                using(var b=new SolidBrush(BackColor))g.FillRectangle(b,ClientRectangle);
-                using(var p=new Pen(Focused?(Amber?Surface.Orange:Surface.Sea):(Amber?Surface.Edge:Surface.LightEdge)))g.DrawRectangle(p,0,0,w-1,h-1);
-                TextRenderer.DrawText(g,Text,Font,new Rectangle(5,0,w-h-4,h),fg,
+                Color face=Enabled?BackColor:surround;
+                Color border=Focused?(Amber?Surface.Orange:Surface.Sea):hover && Enabled?(Amber?Surface.Hint:Surface.Muted):(Amber?Surface.Edge:Surface.LightEdge);
+                ActionButton.Panel(g,new Rectangle(0,0,w,h),Math.Max(6,h/4),face,border);
+                TextRenderer.DrawText(g,Text,Font,new Rectangle(8,0,Math.Max(1,w-h-6),h),fg,
                     TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis);
                 int x=w-h/2,y=h/2,r=Math.Max(3,h/7);
                 using(var pen=new Pen(fg,1.5f)) {
+                    pen.StartCap=LineCap.Round;
+                    pen.EndCap=LineCap.Round;
                     g.SmoothingMode=SmoothingMode.AntiAlias;
                     g.DrawLines(pen,new[]{new Point(x-r,y-r/2),new Point(x,y+r/2),new Point(x+r,y-r/2)});
                 }
@@ -120,28 +169,35 @@ namespace ProxyHub {
         protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e){e.Graphics.Clear(MenuColor);}
         protected override void OnRenderImageMargin(ToolStripRenderEventArgs e){}
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
-            using(var b=new SolidBrush(e.Item.Selected?(Amber?Surface.Orange:Surface.Sea):MenuColor))
-                e.Graphics.FillRectangle(b,new Rectangle(Point.Empty,e.Item.Size));
+            var r=new Rectangle(4,1,Math.Max(1,e.Item.Width-8),Math.Max(1,e.Item.Height-2));
+            if(e.Item.Selected) ActionButton.Panel(e.Graphics,r,5,Amber?Surface.Orange:Surface.Sea,Amber?Surface.Orange:Surface.Sea);
+            else using(var b=new SolidBrush(MenuColor)) e.Graphics.FillRectangle(b,new Rectangle(Point.Empty,e.Item.Size));
         }
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
             e.TextColor=e.Item.Selected?(Amber?Color.Black:Color.White):(Amber?Surface.TextMain:Surface.Ink);
             base.OnRenderItemText(e);
         }
         protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) {
-            e.Graphics.DrawRectangle(Pens.DimGray,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);
+            using(var p=new Pen(Amber?Surface.Edge:Surface.LightEdge))
+                e.Graphics.DrawRectangle(p,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);
         }
         protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) {
-            e.Graphics.DrawLine(Pens.DimGray,8,e.Item.Height/2,e.Item.Width-8,e.Item.Height/2);
+            using(var p=new Pen(Amber?Surface.CardBorder:Surface.LightCardBorder))
+                e.Graphics.DrawLine(p,10,e.Item.Height/2,e.Item.Width-10,e.Item.Height/2);
         }
     }
 
     partial class Surface {
-        internal static readonly Color Orange=Color.FromArgb(255,157,19),Card=Color.FromArgb(31,33,38),
-            LightEdge=Color.FromArgb(103,126,147),Night=Color.FromArgb(17,18,21),Edge=Color.FromArgb(122,130,144),Warm=Color.FromArgb(51,39,24),
-            TextMain=Color.FromArgb(244,244,245),Hint=Color.FromArgb(185,185,191),
-            Header=Color.FromArgb(24,25,29),Good=Color.FromArgb(112,222,173);
+        internal static readonly Color Orange=Color.FromArgb(255,171,50), Card=Color.FromArgb(26,30,38),
+            LightEdge=Color.FromArgb(203,213,225), Night=Color.FromArgb(16,19,25), Edge=Color.FromArgb(69,79,96),
+            TextMain=Color.FromArgb(241,245,249), Hint=Color.FromArgb(166,177,195),
+            Header=Color.FromArgb(22,26,33), Good=Color.FromArgb(52,211,153),
+            CardBorder=Color.FromArgb(54,62,76), LightCardBorder=Color.FromArgb(210,219,230),
+            FieldDark=Color.FromArgb(15,19,28), FieldLight=Color.FromArgb(248,250,252),
+            WarnTone=Color.FromArgb(180,110,0), WarnLight=Color.FromArgb(251,191,36),
+            AccentTone=Color.FromArgb(1,138,120);
         internal bool Amber {get;private set;}
-        readonly Dictionary<Label,Color> labelColors=new Dictionary<Label,Color>();
+        bool win11Rounded;
         static readonly Icon AmberIcon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         static readonly Icon LightIcon=LoadLightIcon();
         static Icon LoadLightIcon() {
@@ -150,83 +206,122 @@ namespace ProxyHub {
         }
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle,int attr,ref int value,int length);
         [DllImport("uxtheme.dll",CharSet=CharSet.Unicode)] static extern int SetWindowTheme(IntPtr handle,string app,string sub);
+        static void ThemeInputHandles(Control root, bool amber) {
+            foreach(Control c in root.Controls) {
+                if(c.IsHandleCreated && (c is TextBox || c is NumericUpDown || c is ComboBox))
+                    SetWindowTheme(c.Handle,amber?"DarkMode_Explorer":null,null);
+                if(c.HasChildren) ThemeInputHandles(c, amber);
+            }
+        }
+        [DllImport("user32.dll")]
+        static extern bool RedrawWindow(IntPtr window,IntPtr rect,IntPtr region,uint flags);
         void StyleWindow() {
             if(!IsHandleCreated)return;
             int dark=Amber?1:0;
             if(DwmSetWindowAttribute(Handle,20,ref dark,4)!=0)DwmSetWindowAttribute(Handle,19,ref dark,4);
-            foreach(Control c in Controls) {
-                if(c.IsHandleCreated && (c is TextBox || c is NumericUpDown || c is ComboBox))
-                    SetWindowTheme(c.Handle,Amber?"DarkMode_Explorer":null,null);
-            }
+            int round=2; // DWMWCP_ROUND
+            win11Rounded=DwmSetWindowAttribute(Handle,33,ref round,4)==0;
+            Color b=Amber?CardBorder:LightEdge;
+            int colorRef=b.R | (b.G<<8) | (b.B<<16);
+            DwmSetWindowAttribute(Handle,34,ref colorRef,4);
+            if(this is Options)ThemeInputHandles(this,Amber);
         }
         Color Background(Color original) {
-            if(!Amber)return original==Ink?Color.White:original;
-            if(original==Ink)return Header;
-            if(original==Pale)return Warm;
-            if(original==Color.White)return Card;
-            return Night;
+            if(original==Ink)return Amber?Header:Color.White;
+            if(original==Color.White)return Amber?Card:Color.White;
+            return Amber?Night:Cloud;
         }
-        Color Letter(Color tone) {
-            if(!Amber)return tone;
+        internal Color Letter(Color tone) {
+            if(!Amber) {
+                if(tone==AccentTone) return Sea;
+                if(tone==Color.Firebrick) return Color.FromArgb(205,50,60);
+                return tone;
+            }
+            if(tone==AccentTone)return Orange;
             if(tone==Ink)return TextMain;
             if(tone==Muted)return Hint;
             if(tone==Sea)return Good;
-            if(tone==Color.Firebrick)return Color.Salmon;
+            if(tone==WarnTone)return WarnLight;
+            if(tone==Color.Firebrick)return Color.FromArgb(248,113,113);
             return tone;
         }
         protected void Tint(Label label, Color color) {
-            labelColors[label]=color;
+            if(label.Tag is Color && (Color)label.Tag==color)return;
+            label.Tag=color;
             label.ForeColor=Letter(color);
         }
         protected void StyleButton(ActionButton button,bool accent) {
             Color fill=Amber?Orange:Sea;
             Color border=accent?fill:Amber?Edge:LightEdge;
-            if(button.FlatAppearance.BorderColor==border)return;
+            if(button.FlatAppearance.BorderColor==border && button.Accent==accent)return;
             button.Accent=accent;
-            button.BackColor=accent?fill:Amber?Color.FromArgb(42,45,52):Color.White;
+            button.BackColor=accent?fill:Amber?Color.FromArgb(31,38,52):Color.White;
             button.ForeColor=accent?(Amber?Color.Black:Color.White):Amber?TextMain:Ink;
             button.FlatAppearance.BorderColor=border;
-            button.FlatAppearance.MouseOverBackColor=accent?(Amber?Color.FromArgb(255,180,55):Color.FromArgb(0,95,83)):
-                Amber?Color.FromArgb(57,57,61):Color.FromArgb(231,238,244);
-            button.FlatAppearance.MouseDownBackColor=accent?(Amber?Color.FromArgb(228,131,0):Color.FromArgb(0,78,69)):
-                Amber?Color.FromArgb(72,62,46):Color.FromArgb(218,230,239);
+            button.FlatAppearance.MouseOverBackColor=accent?(Amber?Color.FromArgb(255,176,36):Color.FromArgb(10,118,103)):
+                Amber?Color.FromArgb(42,51,69):Color.FromArgb(244,247,252);
+            button.FlatAppearance.MouseDownBackColor=accent?(Amber?Color.FromArgb(217,134,4):Color.FromArgb(8,98,85)):
+                Amber?Color.FromArgb(25,31,43):Color.FromArgb(232,238,247);
         }
         internal void ApplyLook(bool amber) {
             Amber=amber;
+            InvalidateBackgroundCache();
             SuspendLayout();
             try {
                 BackColor=Background(Cloud);
                 ForeColor=Letter(Ink);
                 Icon=Amber?AmberIcon:LightIcon;
+                Color fieldBg=Amber?FieldDark:FieldLight;
+                Color fieldBorder=Amber?Edge:LightEdge;
+                Color accent=Amber?Orange:Sea;
                 foreach(var item in layout) {
                     var c=item.Key;
                     Color area=Cloud;
-                    foreach(var sheet in sheets)if(sheet.Key.Contains(item.Value)){area=sheet.Value;break;}
-                    if(c is Label) {
-                        c.BackColor=Background(area);
-                        c.ForeColor=Letter(labelColors[(Label)c]);
-                    } else if(c is Wordmark) {
-                        c.BackColor=Background(area);c.ForeColor=ForeColor;((Wordmark)c).Amber=Amber;
-                    } else if(c is CaptionButton) {
-                        c.BackColor=Background(Ink);
-                        c.ForeColor=ForeColor;
-                    } else if(c is ActionButton) {
-                        var button=(ActionButton)c;
-                        button.Surround=Background(area);
+                    int bestArea=int.MaxValue;
+                    foreach(var sheet in sheets) {
+                        if(sheet.Key.Contains(item.Value)) {
+                            int a=sheet.Key.Width*sheet.Key.Height;
+                            if(a<bestArea) { bestArea=a; area=sheet.Value; }
+                        }
+                    }
+                    Color surround=Background(area);
+                    var button=c as ActionButton;
+                    if(button!=null) {
+                        button.Surround=surround;
                         button.DisabledText=Letter(Muted);
                         StyleButton(button,button.Accent);
-                    } else if(c is ThemeCheck) {
-                        ((ThemeCheck)c).Amber=Amber;
-                        c.BackColor=Background(area);
-                        c.ForeColor=ForeColor;
-                    } else {
-                        c.BackColor=Amber?Night:Cloud;
-                        c.ForeColor=ForeColor;
-                        if(c is ThemeCombo)((ThemeCombo)c).Amber=Amber;
+                        continue;
+                    }
+                    var input=c as ThemeInput;
+                    if(input!=null) {
+                        input.ApplyTheme(amber,surround,fieldBg,ForeColor,fieldBorder,accent);
+                        continue;
+                    }
+                    var num=c as ThemeNumber;
+                    if(num!=null) {
+                        num.ApplyTheme(amber,surround,fieldBg,ForeColor,fieldBorder,accent);
+                        continue;
+                    }
+                    bool field=c is TextBox || c is NumericUpDown || c is ThemeCombo;
+                    c.BackColor=field?fieldBg:surround;
+                    c.ForeColor=c is Label?Letter((Color)c.Tag):ForeColor;
+                    if(c is Wordmark)((Wordmark)c).Amber=Amber;
+                    if(c is ThemeCheck)((ThemeCheck)c).Amber=Amber;
+                    if(c is ThemeCombo) {
+                        var cb=(ThemeCombo)c;
+                        cb.Amber=Amber;
+                        cb.Surround=surround;
                     }
                 }
                 StyleWindow();
-            } finally {ResumeLayout(true);Invalidate(true);}
+            } finally {
+                ResumeLayout(false);
+                // Commit the whole palette before the tray or disk is updated.
+                if(IsHandleCreated && Visible && WindowState!=FormWindowState.Minimized) {
+                    const uint InvalidateArea=1, AllChildren=0x80, UpdateNow=0x100;
+                    RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,InvalidateArea|AllChildren|UpdateNow);
+                }
+            }
         }
     }
 }
