@@ -11,17 +11,22 @@ namespace ProxyHub {
         public static readonly string[] Names = { "Phantom", "Clash", "v2rayN" };
         public static readonly string[] Labels = { "Phantom", "Clash Verge", "v2rayN" };
         public static readonly string[] Modes = { "智能分流", "最低延迟", "故障转移", "负载均衡", "手动锁定" };
-        public static readonly string[] Targets = {"Phantom", "Clash", "v2rayN", "Fast", "Balance", "DIRECT", "REJECT"};
+        public static readonly string[] Targets = {"Phantom", "Clash", "v2rayN", "Fast", "Balance", "DIRECT", "REJECT", AgRoute.Group};
         public const int DefaultPort=7890;
         public int Port = DefaultPort;
         public int[] Ports = { 7891, 7892, 7903 };
+        [ScriptIgnore] public string StartupNote;
         public int PortRevision=2;
         public string[] Protocols = { "http", "socks5", "socks5" };
         public int Mode = 0, Preferred = 0;
+        public int AgPreferred=1;
+        public bool WatchAntigravity;
         public string Rules = String.Join("\r\n", new [] {
             "openai.com Phantom", "chatgpt.com Phantom", "oaistatic.com Phantom",
             "oaiusercontent.com Phantom", "anthropic.com v2rayN", "claude.ai v2rayN",
             "claude.com v2rayN", "gemini.google.com Clash", "generativelanguage.googleapis.com Clash",
+            "daily-cloudcode-pa.googleapis.com Antigravity", "cloudcode-pa.googleapis.com Antigravity",
+            "aicode.googleapis.com Antigravity",
             "github.com Fast", "githubusercontent.com Fast", "cn DIRECT",
             "@Cursor.exe Phantom", "@claude.exe v2rayN", "@codex.exe Phantom" });
         public string TestUrl = "https://www.gstatic.com/generate_204";
@@ -47,7 +52,7 @@ namespace ProxyHub {
         }
 
         public static Settings Load(string file) {
-            if(!File.Exists(file)) return new Settings();
+            if(!File.Exists(file)) return FirstRun.Defaults();
             string raw=File.ReadAllText(file);
             var current=Decode<Settings>(raw);
             bool legacy=!Decode<Dictionary<string,object>>(raw).ContainsKey("PortRevision");
@@ -67,15 +72,29 @@ namespace ProxyHub {
         }
 
         public static void Save(string file, object value) {
-            string temp = file + ".new";
-            File.WriteAllText(temp, Encode(value), new UTF8Encoding(false));
-            if (File.Exists(file)) File.Replace(temp, file, null);
-            else File.Move(temp, file);
+            string temp=file+"."+Guid.NewGuid().ToString("N")+".new";
+            byte[] contents=Encoding.UTF8.GetBytes(Encode(value));
+            bool created=false;
+            try {
+                using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                    created=true;
+                    stream.Write(contents,0,contents.Length);
+                }
+                if(File.Exists(file))File.Replace(temp,file,null);
+                else File.Move(temp,file);
+                created=false;
+            } finally {
+                if(created) {
+                    try {File.Delete(temp);} catch(IOException) {} catch(UnauthorizedAccessException) {}
+                }
+            }
         }
 
-        public string Config(int adapterPort=0) {
+        internal const string SkyAddress="127.0.0.2", SkyInbound="ProxyHubSkydive";
+        public string Config(int adapterPort=0,bool sky=false) {
             if(DirectTimeout<500 || DirectTimeout>5000) throw new Exception("直连超时请设在 500–5000 毫秒之间。");
             if (Mode < 0 || Mode >= Modes.Length || Preferred < 0 || Preferred >= Names.Length ||
+                AgPreferred < 0 || AgPreferred >= Names.Length ||
                 Ports == null || Ports.Length != 3 || Protocols == null || Protocols.Length != 3 ||
                 Protocols.Any(x => x != "http" && x != "socks5")) throw new Exception("请检查模式和上游协议。");
             int[] all = Ports.Concat(new [] { Port }).ToArray();
@@ -87,7 +106,9 @@ namespace ProxyHub {
                 uri.Fragment != "" || TestUrl.Length > 240 || Interval < 15 || Interval > 3600)
                 throw new Exception("请使用不含账号、查询参数和片段的 HTTP(S) 测速地址，间隔 15 至 3600 秒。");
 
-            var proxies = Names.Select((n,i) => new { name=n, type=Protocols[i], server="127.0.0.1", port=Ports[i], udp=false }).ToList();
+            if(sky && (all.Any(p=>p==34010 || p==34011) || Protocols.Any(p=>p!="socks5")))
+                throw new InvalidOperationException("Skydive 托管需要三条 SOCKS5 线路，入口和上游应避开 34010、34011。");
+            var proxies = Names.Select((n,i) => new { name=n, type=Protocols[i], server="127.0.0.1", port=Ports[i], udp=sky }).ToList();
             bool smart=UseSmart && adapterPort>0;
             if(smart) {
                 if(all.Contains(adapterPort))throw new Exception("内部端口冲突，请重新启动。");
@@ -119,16 +140,32 @@ namespace ProxyHub {
                 if (fields.Length != 2 || !Targets.Contains(fields[1]) ||
                     !Regex.IsMatch(key, proc ? @"(?i)^@[a-z0-9_.+-]+\.exe$" : @"(?i)^[a-z0-9-]+(\.[a-z0-9-]+)*$"))
                     throw new Exception("第 " + row + " 行规则无效。格式示例  chatgpt.com Phantom");
+                if(fields[1]==AgRoute.Group && !AgRoute.IsHost(key))
+                    throw new Exception("第 "+row+" 行只能将 Antigravity API 域名指向专用组。");
                 string dest = Names.Contains(fields[1]) ? "Prefer"+fields[1] : fields[1];
-                if (Mode == 0) rules.Add((proc ? "PROCESS-NAME," + key.Substring(1) : "DOMAIN-SUFFIX," + key) + "," + dest);
+                if(Mode==0) {
+                    // The OS sees the relay process. Preserve the original rule order
+                    // using a named inbound on the same port, never the helper's name.
+                    if(sky && String.Equals(key,"@Skydive.exe",StringComparison.OrdinalIgnoreCase))
+                        rules.Add("IN-NAME,"+SkyInbound+","+dest);
+                    rules.Add((proc ? "PROCESS-NAME," + key.Substring(1) :
+                        (dest==AgRoute.Group?"DOMAIN,":"DOMAIN-SUFFIX,") + key) + "," + dest);
+                }
             }
+            if(rules.Any(r=>r.EndsWith(","+AgRoute.Group,StringComparison.Ordinal)))
+                groups.Add(new {name=AgRoute.Group,type="select",proxies=AgRoute.Order(AgPreferred).Select(i=>Names[i]).ToArray()});
+            // The direct-first adapter only speaks TCP. Unknown relay destinations
+            // use a proxy group even when they arrive as an IP address.
+            if(sky)rules.Add("IN-NAME,"+SkyInbound+","+DefaultRoute());
             rules.Add("MATCH," + (smart?"AutoDirect":DefaultRoute()));
-            string json = Encode(new Dictionary<string,object> {
+            var config = new Dictionary<string,object> {
                 {"mixed-port", Port}, {"allow-lan", false}, {"bind-address","127.0.0.1"},
                 {"mode","rule"}, {"log-level","silent"}, {"find-process-mode","strict"},
                 {"profile", new Dictionary<string,bool>{{"store-selected",false}}},
                 {"proxies",proxies}, {"proxy-groups",groups}, {"rules",rules}
-            });
+            };
+            if(sky)config["listeners"]=new[]{new { name=SkyInbound,type="socks",listen=SkyAddress,port=Port,udp=true }};
+            string json=Encode(config);
             if (Encoding.UTF8.GetByteCount(json) > 21000) throw new Exception("配置过长，请精简分流规则。");
             return json;
         }

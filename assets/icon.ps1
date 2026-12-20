@@ -19,20 +19,19 @@ foreach ($size in $sizes) {
     $path.AddArc(35,35,28,28,0,90)
     $path.AddArc(1,35,28,28,90,90)
     $path.CloseFigure()
-    $tile = if ($Amber) {[System.Drawing.Color]::FromArgb(255,157,19)} else {[System.Drawing.Color]::FromArgb(0,111,100)}
-    $line = if ($Amber) {[System.Drawing.Color]::FromArgb(20,20,21)} else {[System.Drawing.Color]::White}
-    $tip = if ($Amber) {[System.Drawing.Brushes]::Black} else {[System.Drawing.Brushes]::White}
-    $root = if ($Amber) {[System.Drawing.Brushes]::Black} else {[System.Drawing.Brushes]::Aquamarine}
+    # Preserve the original switch and filenames for existing build scripts.
+    $tile = if ($Amber) {[System.Drawing.Color]::FromArgb(255,136,26)} else {[System.Drawing.Color]::FromArgb(100,83,232)}
+    $mark = if ($Amber) {[System.Drawing.Brushes]::Black} else {[System.Drawing.Brushes]::White}
     $fill = [System.Drawing.SolidBrush]::new($tile)
     $g.FillPath($fill,$path)
-    $pen = [System.Drawing.Pen]::new($line,4)
+    $pen = [System.Drawing.Pen]::new($mark,4)
     $pen.StartCap='Round'
     $pen.EndCap='Round'
-    foreach($y in 15,32,49) {
-        $g.DrawBezier($pen,18,32,35,32,30,$y,46,$y)
-        $g.FillEllipse($tip,41,($y-5),10,10)
+    foreach($y in 19,45) {
+        $g.DrawLine($pen,21,32,43,$y)
+        $g.FillEllipse($mark,37,($y-6),12,12)
     }
-    $g.FillEllipse($root,9,24,16,16)
+    $g.FillEllipse($mark,13,25,14,14)
     $png = [System.IO.MemoryStream]::new()
     $bmp.Save($png,[System.Drawing.Imaging.ImageFormat]::Png)
     $writer.Write([byte]($size%256))

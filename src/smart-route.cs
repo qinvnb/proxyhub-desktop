@@ -26,6 +26,15 @@ namespace ProxyHub {
         readonly TcpListener listener=new TcpListener(IPAddress.Loopback,0);
         readonly ConcurrentDictionary<string,Decision> cache=new ConcurrentDictionary<string,Decision>();
         readonly ConcurrentDictionary<TcpClient,byte> clients=new ConcurrentDictionary<TcpClient,byte>();
+        readonly ConcurrentDictionary<TcpClient,Tuple<string,int>> exits=new ConcurrentDictionary<TcpClient,Tuple<string,int>>();
+        internal Dictionary<string,int> ActiveExits() {
+            var result=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+            foreach(var pair in exits.Values) {
+                int previous;
+                result[pair.Item1]=result.TryGetValue(pair.Item1,out previous) && previous!=pair.Item2 ? -1 : pair.Item2;
+            }
+            return result;
+        }
         readonly SemaphoreSlim[] locks=Enumerable.Range(0,64).Select(i=>new SemaphoreSlim(1,1)).ToArray();
         readonly SemaphoreSlim capacity=new SemaphoreSlim(384,384);
         volatile Settings config;
@@ -128,6 +137,7 @@ namespace ProxyHub {
                         early=tunnel.Item2;
                     }
                     if(stopped)throw new IOException();
+                    exits[source]=Tuple.Create(host+":"+port,direct ? 0 : ((IPEndPoint)target.Client.RemoteEndPoint).Port);
                     await Write(input,new byte[]{5,0,0,1,0,0,0,0,0,0}).ConfigureAwait(false);
                     ready=true;
                 }
@@ -145,6 +155,7 @@ namespace ProxyHub {
                 if(!ready) try {SendFailure(source);} catch(Exception) {}
             } finally {
                 if(target!=null)target.Close();
+                Tuple<string,int> removed;exits.TryRemove(source,out removed);
                 source.Close();byte ignored;clients.TryRemove(source,out ignored);capacity.Release();
             }
         }
@@ -263,8 +274,8 @@ namespace ProxyHub {
             throw new IOException("CONNECT header too large");
         }
         // Talk to an already configured loopback upstream, never to the system proxy.
-        async Task<Tuple<TcpClient,ArraySegment<byte>>> ViaProxy(string host,int port,Settings cfg) {
-            foreach(int i in order) {
+        async Task<Tuple<TcpClient,ArraySegment<byte>>> ViaProxy(string host,int port,Settings cfg,int[] candidates=null) {
+            foreach(int i in candidates??order) {
                 if(stopped || cfg.Ports[i]==Port || cfg.Ports[i]==cfg.Port)continue;
                 TcpClient tcp=null;
                 try {
@@ -298,6 +309,17 @@ namespace ProxyHub {
                 } catch(Exception) {if(tcp!=null)tcp.Close();}
             }
             throw new IOException("没有可用的上游线路");
+        }
+        internal async Task<bool> ServiceTls(string host,Settings cfg,int index) {
+            try {
+                var tunnel=await ViaProxy(host,443,cfg,new[]{index}).ConfigureAwait(false);
+                using(var client=tunnel.Item1)
+                using(var timer=new Timer(_=>client.Close(),null,4500,Timeout.Infinite))
+                using(var tls=new SslStream(client.GetStream(),false)) {
+                    await tls.AuthenticateAsClientAsync(host,null,SslProtocols.None,false).ConfigureAwait(false);
+                    return tls.IsAuthenticated;
+                }
+            } catch(Exception) {return false;}
         }
         public void Dispose() {
             stopped=true;listener.Stop();

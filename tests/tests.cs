@@ -6,8 +6,61 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Linq;
+using System.Collections.Generic;
+using Microsoft.Win32;
 
 namespace ProxyHub {
+    // Limit registry access to this run's temporary keys. Restricted hosts may
+    // deny HKCU writes, in which case all opens share a per-key memory store.
+    sealed class TestRegistry {
+        public static readonly TestRegistry CurrentUser = new TestRegistry();
+        readonly Dictionary<string,Key> keys = new Dictionary<string,Key>();
+        public sealed class Key : IDisposable {
+            readonly RegistryKey real;
+            readonly Dictionary<string,object> values;
+            public Key(RegistryKey real) {
+                this.real=real;
+                if(real==null)values=new Dictionary<string,object>(StringComparer.OrdinalIgnoreCase);
+            }
+            public object GetValue(string name,object fallback=null) {
+                if(real!=null)return real.GetValue(name,fallback);
+                object value;
+                lock(values)return values.TryGetValue(name,out value)?value:fallback;
+            }
+            public void SetValue(string name,object value,RegistryValueKind kind=RegistryValueKind.Unknown) {
+                if(real!=null)real.SetValue(name,value,kind);
+                else lock(values)values[name]=value;
+            }
+            public void DeleteValue(string name,bool strict) {
+                if(real!=null)real.DeleteValue(name,strict);
+                else lock(values)if(!values.Remove(name) && strict)throw new ArgumentException(name);
+            }
+            public void Dispose() {if(real!=null)real.Dispose();}
+        }
+        public Key CreateSubKey(string name) {
+            if(!System.Text.RegularExpressions.Regex.IsMatch(name,@"^Software\\ProxyHub(?:Desktop)?Tests-[a-f0-9]{32}\z"))
+                throw new ArgumentException("Not a temporary test key", "name");
+            try {
+                var key=Registry.CurrentUser.CreateSubKey(name);
+                keys.Add(name,null);
+                return new Key(key);
+            } catch(UnauthorizedAccessException) {
+            } catch(System.Security.SecurityException) { }
+            Console.WriteLine("HKCU write denied. Using isolated in-memory proxy settings.");
+            return keys[name]=new Key(null);
+        }
+        public Key OpenSubKey(string name,bool writable=false) {
+            Key key;
+            if(!keys.TryGetValue(name,out key))throw new InvalidOperationException("Unknown test key");
+            return key??new Key(Registry.CurrentUser.OpenSubKey(name,writable));
+        }
+        public void DeleteSubKey(string name,bool strict) {
+            Key key;
+            if(!keys.TryGetValue(name,out key))return;
+            if(key==null)Registry.CurrentUser.DeleteSubKey(name,strict);
+            keys.Remove(name);
+        }
+    }
     sealed class Stub : IDisposable {
         TcpListener listener = new TcpListener(IPAddress.Loopback,0);
         public int Port;
@@ -39,7 +92,8 @@ namespace ProxyHub {
                                 string header;
                                 while (!String.IsNullOrEmpty(header=reader.ReadLine())) first+=" "+header;
                                 Thread.Sleep(Delay);
-                                if (first.Contains("probe.invalid")) Interlocked.Increment(ref Hits);
+                                if (first.Contains("probe.invalid") || first.Contains(AgRoute.Daily) || first.Contains(AgRoute.License))
+                                    Interlocked.Increment(ref Hits);
                                 var data=Payload;
                                 var response=data==null?"204 No Content":"200 OK\r\nContent-Length: "+data.Length;
                                 var bytes=Encoding.ASCII.GetBytes("HTTP/1.1 "+response+"\r\nConnection: close\r\n\r\n");
@@ -58,59 +112,188 @@ namespace ProxyHub {
         static extern IntPtr GetThreadDpiAwarenessContext();
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
-        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
-        static extern int GetPixel(IntPtr dc,int x,int y);
-        // Refresh real child windows in the order that used to leave stale button
-        // pixels. DrawToBitmap alone starts with a clean surface and misses this.
+        static void Click(System.Windows.Controls.Button button) {
+            if(!button.IsEnabled)throw new Exception("Disabled action "+button.Name);
+            button.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        }
         static void CheckSwitches(Desk desk) {
-            var buttons=desk.Controls.OfType<ActionButton>();
-            var switches=desk.Controls.OfType<ThemeCheck>().ToArray();
-            Check(switches.Length==2,"both switches present");
-            foreach(var toggle in switches) {
-                var button=toggle.Text=="直连优先"?buttons.Single(b=>b.Symbol==Glyph.Power):buttons.First(b=>b.Text=="锁定");
-                bool original=toggle.Checked;
-                for(int i=0;i<2;i++) {
-                    toggle.Checked=!toggle.Checked;
-                    button.Refresh();
-                    toggle.Refresh();
-                    using(var g=toggle.CreateGraphics()) {
-                        var dc=g.GetHdc();
-                        try {
-                            int expected=System.Drawing.ColorTranslator.ToWin32(toggle.BackColor);
-                            for(int x=1;x<toggle.Width-1;x+=5)
-                                if(GetPixel(dc,x,1)!=expected)
-                                    throw new Exception("Stale WM_PAINT pixels on "+toggle.Text);
-                        } finally {g.ReleaseHdc(dc);}
-                    }
-                }
-                Check(toggle.Checked==original,"clean WM_PAINT "+toggle.Text);
+            foreach(string name in new[]{"Priority","Autostart"}) {
+                var toggle=desk.Board.Part<System.Windows.Controls.CheckBox>(name);
+                bool? original=toggle.IsChecked;
+                toggle.IsChecked=!original;
+                CheckRestoredFrame(desk);
+                toggle.IsChecked=original;
+                Check(toggle.IsChecked==original,"switch state "+name);
             }
         }
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         static extern bool GetUpdateRect(IntPtr window, IntPtr rect, bool erase);
+        static System.Windows.Media.Imaging.RenderTargetBitmap Frame(Desk desk) {
+            desk.PerformLayout();
+            var root=desk.Board.Root;
+            root.UpdateLayout();
+            int w=desk.ClientSize.Width,h=desk.ClientSize.Height;
+            if(desk.Board.Bounds!=desk.ClientRectangle || root.ActualWidth<=0 || root.ActualHeight<=0)
+                throw new Exception("Dashboard does not cover client");
+            var image=new System.Windows.Media.Imaging.RenderTargetBitmap(w,h,w*96.0/root.ActualWidth,h*96.0/root.ActualHeight,
+                System.Windows.Media.PixelFormats.Pbgra32);
+            image.Render(root);
+            return image;
+        }
+        static void CheckRestoredFrame(Desk desk) {
+            // Check the composite image, including every control, for large patches
+            // of the opposite palette. Sampling the parent misses stale child pixels.
+            var image=Frame(desk);
+            int w=image.PixelWidth,h=image.PixelHeight,step=Math.Max(12,w/65);
+            var pixels=new byte[4*w*h];
+            image.CopyPixels(pixels,w*4,0);
+            var palette=desk.Amber?ThemePalette.Night:ThemePalette.Day;
+            var power=desk.Board.ActionPart("Power");
+            var face=(System.Windows.Controls.Border)power.Template.FindName("box",power);
+            var fill=((System.Windows.Media.SolidColorBrush)face.Background).Color;
+            var ink=((System.Windows.Media.SolidColorBrush)desk.Board.TextPart("PowerText").Foreground).Color;
+            if(fill.R!=palette["Solid"].R || fill.G!=palette["Solid"].G || fill.B!=palette["Solid"].B ||
+                ink.R!=palette["OnSolid"].R || ink.G!=palette["OnSolid"].G || ink.B!=palette["OnSolid"].B)
+                throw new Exception("Primary action did not switch foreground and fill together");
+            for(int y=3;y+step<h;y+=step)for(int x=3;x+step<w;x+=step) {
+                int foreign=0;
+                for(int yy=y;yy<y+step;yy+=2)for(int xx=x;xx<x+step;xx+=2) {
+                    int p=(yy*w+xx)*4;
+                    if(pixels[p+3]<245 || (desk.Amber
+                        ? pixels[p]>225 && pixels[p+1]>222 && pixels[p+2]>222
+                        : pixels[p]<86 && pixels[p+1]<70 && pixels[p+2]<70))foreign++;
+                }
+                if(foreign*5>step*step)throw new Exception("Mixed palette at "+x+","+y+" dark="+desk.Amber);
+            }
+            foreach(string name in new[]{"Sidebar","TrafficCard","EntryCard","RoutesCard","AppsCard"}) {
+                var panel=desk.Board.Part<System.Windows.Controls.Border>(name);
+                if(!panel.IsVisible || panel.Background!=desk.Board.Root.FindResource(name=="Sidebar"?"Rail":"Card"))
+                    throw new Exception("Palette out of sync "+name);
+            }
+        }
+        static void CheckDashboardRestore(Desk desk) {
+            desk.RenderAt(168);
+            foreach(bool dark in new[]{false,true}) {
+                desk.ApplyLook(dark);
+                for(int i=0;i<2;i++) {
+                    desk.WindowState=System.Windows.Forms.FormWindowState.Minimized;
+                    System.Windows.Forms.Application.DoEvents();
+                    desk.WindowState=System.Windows.Forms.FormWindowState.Normal;
+                    System.Windows.Forms.Application.DoEvents();
+                    CheckRestoredFrame(desk);
+                    desk.Hide();
+                    System.Windows.Forms.Application.DoEvents();
+                    desk.Show();
+                    System.Windows.Forms.Application.DoEvents();
+                    CheckRestoredFrame(desk);
+                    desk.Activate();
+                    System.Windows.Forms.Application.DoEvents();
+                    CheckRestoredFrame(desk);
+                }
+            }
+            Check(true,"dashboard frame after minimize, tray and activation at 175% in both themes");
+        }
+        static void CheckThemeGroup(Desk desk,Options settings,ProcessDialog process,RouteDialog report) {
+            var windows=new Surface[]{settings,process,report};
+            foreach(var child in windows)desk.AddOwnedForm(child);
+            var menu=(System.Windows.Forms.ToolStripMenuItem)typeof(Desk).GetField("themeMenu",
+                System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance).GetValue(desk);
+            var editor=settings.Controls.OfType<ThemeInput>().First(t=>t.Multiline)
+                .Controls.OfType<System.Windows.Forms.TextBox>().Single();
+            string original=editor.Text;
+            editor.Select(2,4);
+            var rows=Enumerable.Range(0,10).Select(i=>new RouteRow {
+                Process=i==0?"language_server.exe":i==1?"Skydive.exe":"client-"+i+".exe",
+                Target=i==0?AgRoute.Daily:"service-"+i+".example.com",
+                Rule=i==0?"Antigravity 专用":"域名 example.com",
+                Exit=i==0?"Clash Verge  7892":"Phantom  7891",
+                Chain=i==0?"Antigravity → Clash":"Fast → Phantom"
+            }).ToArray();
+            var demo=new RouteReport{Rows=rows,Note="Antigravity   Clash Verge  ·  7892     按服务首选线路",
+                Service=new[]{"两个接口 TLS 正常  ·  尚未验证","两个接口 TLS 正常  ·  已发起生成","两个接口 TLS 正常  ·  尚未验证"}};
+            report.Display(demo);
+            var filter=report.Controls.OfType<ThemeInput>().Single();
+            filter.Text="7892";
+            var pause=report.Controls.OfType<ActionButton>().Single(b=>b.Text=="暂停刷新");
+            pause.PerformClick();
+            report.Display(new RouteReport {Note=demo.Note,Rows=new RouteRow[0],Service=demo.Service});
+            Check(report.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text=="language_server.exe")
+                && !report.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text=="Skydive.exe"),"diagnostic port filter and frozen snapshot");
+            try {
+                for(int i=0;i<4;i++) {
+                    bool previous=desk.Amber;
+                    menu.PerformClick();
+                    if(desk.Amber==previous || windows.Any(w=>w.Amber!=desk.Amber || w.BackColor!=desk.BackColor))
+                        throw new Exception("Tray theme did not reach all open windows");
+                    foreach(var w in windows) {
+                        if(w.Controls.OfType<CaptionButton>().Single().BackColor!=(desk.Amber?Surface.Header:System.Drawing.Color.White))
+                            throw new Exception("Caption not synchronized "+w.Text);
+                        foreach(System.Windows.Forms.Control c in w.Controls)
+                            if(c.Visible && GetUpdateRect(c.Handle,IntPtr.Zero,false))throw new Exception("Deferred dialog paint "+w.Text+" "+c.Text);
+                    }
+                    if(editor.Text!=original || editor.SelectionStart!=2 || editor.SelectionLength!=4)
+                        throw new Exception("Theme changed editor selection");
+                    if(filter.Text!="7892" || pause.Text!="恢复刷新")throw new Exception("Lost diagnostics state");
+                }
+                desk.Hide();
+                menu.PerformClick();
+                Check(!desk.Visible && windows.All(w=>w.Amber==desk.Amber),"hidden tray theme does not reveal dashboard");
+                menu.PerformClick();
+                desk.Show();
+                System.Windows.Forms.Application.DoEvents();
+                pause.PerformClick();
+                report.Display(demo);
+                filter.Text="SKYDIVE";
+                Check(report.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text=="Skydive.exe"),"diagnostic app search");
+                filter.Text="no-such-route";
+                Check(report.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text.Contains("无匹配连接")),"diagnostic empty search");
+                filter.Text="";
+                report.Controls.OfType<ActionButton>().Single(b=>b.Text=="下一页").PerformClick();
+                Check(report.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text=="client-9.exe"),"diagnostic next page");
+                report.Controls.OfType<ActionButton>().Single(b=>b.Text=="上一页").PerformClick();
+                Check(true,"tray theme across dashboard, settings, relay, diagnostics and editor selection");
+            } finally {foreach(var child in windows)desk.RemoveOwnedForm(child);}
+        }
         static void CheckThemeFrames(Desk desk) {
-            var button=desk.Controls.OfType<ActionButton>().Single(b=>b.Symbol==Glyph.Theme);
-            var controls=desk.Controls.Cast<System.Windows.Forms.Control>().Where(c=>c.Visible).ToArray();
-            var bounds=controls.Select(c=>c.Bounds).ToArray();
+            var button=desk.Board.ActionPart("Theme");
+            var bounds=desk.Board.Bounds;
             var times=new long[12];
             for(int i=0;i<times.Length;i++) {
                 bool previous=desk.Amber;
                 var elapsed=System.Diagnostics.Stopwatch.StartNew();
-                button.PerformClick();
+                Click(button);
                 times[i]=elapsed.ElapsedMilliseconds;
-                // No message pump or DrawToBitmap before this check. A deferred
-                // child paint could otherwise leave the old theme on screen.
-                if(desk.Amber==previous || button.Text!=(desk.Amber?"浅色":"深色"))
+                if(desk.Amber==previous || desk.Board.TextPart("ThemeIcon").Text!=(desk.Amber?"\uE706":"\uE708"))
                     throw new Exception("Theme did not change");
-                foreach(var c in controls)
-                    if(GetUpdateRect(c.Handle,IntPtr.Zero,false))
-                        throw new Exception("Deferred theme paint: "+c.GetType().Name+" "+c.Text);
-                if(!bounds.SequenceEqual(controls.Select(c=>c.Bounds)))
-                    throw new Exception("Theme changed layout");
+                CheckRestoredFrame(desk);
+                if(bounds!=desk.Board.Bounds)throw new Exception("Theme changed layout");
             }
             Array.Sort(times);
             Console.WriteLine("Theme switch incl. persistence, ms: "+String.Join(",",times));
-            Check(true,"12 consecutive theme switches with all dashboard children painted");
+            Check(true,"12 successive dashboard theme switches with full frame inspection");
+        }
+        static void CheckModalTheme(Desk desk,Settings cfg) {
+            var flags=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
+            var item=(System.Windows.Forms.ToolStripMenuItem)typeof(Desk).GetField("themeMenu",flags).GetValue(desk);
+            bool ok=false;
+            using(var panel=new Options(cfg,desk.Amber)) {
+                panel.Opacity=0;
+                panel.ShowInTaskbar=false;
+                panel.Shown+=delegate {
+                    panel.BeginInvoke(new Action(delegate {
+                        try {
+                            bool before=desk.Amber;
+                            item.PerformClick();
+                            ok=panel.Visible && desk.Visible && panel.Amber!=before && panel.Amber==desk.Amber &&
+                                desk.Board.TextPart("ThemeIcon").Text==(desk.Amber?"\uE706":"\uE708");
+                            item.PerformClick();
+                            ok=ok && panel.Amber==before && desk.Amber==before;
+                        } finally {panel.Close();}
+                    }));
+                };
+                typeof(Surface).GetMethod("ShowPanel",flags).Invoke(desk,new object[]{panel});
+            }
+            Check(ok,"modal settings tray switch and dashboard theme");
         }
         static void CheckLayout(Surface form,int dpi,string folder) {
             var controls=form.Controls.Cast<System.Windows.Forms.Control>().ToArray();
@@ -138,9 +321,81 @@ namespace ProxyHub {
             if(dpi==120 && form is Options) SaveView(form,folder,"light-settings");
             form.ApplyLook(true);
             Check(bounds.SequenceEqual(controls.Select(c=>c.Bounds)),"dark layout "+form.Text+" "+dpi);
-            if(form is Desk && (dpi==96 || dpi==192))SaveView(form,folder,"main-"+dpi);
+        }
+        static void CheckDashboardLayout(Desk desk,int dpi,string folder) {
+            System.Windows.Forms.Application.DoEvents();
+            foreach(bool dark in new[]{false,true}) {
+                desk.ApplyLook(dark);
+                CheckRestoredFrame(desk);
+                var root=desk.Board.Root;
+                foreach(var action in new[]{"Minimize","Close","Copy","Settings","Relay","Report","Power","Theme","Check","Speed"}
+                    .Select(desk.Board.ActionPart).Concat(desk.Board.Modes).Concat(desk.Board.Locks).Concat(desk.Board.Launch)) {
+                    var center=action.TranslatePoint(new System.Windows.Point(action.ActualWidth/2,action.ActualHeight/2),root);
+                    var hit=root.InputHitTest(center) as System.Windows.DependencyObject;
+                    if(hit==null || (hit!=action && !action.IsAncestorOf(hit)))
+                        throw new Exception("Action obscured "+action.Name+" at "+dpi);
+                }
+            }
+            Check(true,"dashboard palette and hit testing "+dpi);
+            if(dpi==96 || dpi==192)SaveView(desk,folder,"main-"+dpi);
+        }
+        static void CheckModes(Desk desk,string folder) {
+            var board=desk.Board;
+            foreach(int mode in new[]{4,2,1,3,0}) {
+                Click(mode==4?board.Locks[1]:board.Modes[mode]);
+                for(int i=0;i<200;i++) {
+                    System.Windows.Forms.Application.DoEvents();
+                    if(board.Modes[mode].IsEnabled && (string)board.Modes[mode].Tag=="active")break;
+                    Thread.Sleep(25);
+                }
+                var selected=Settings.Load(Path.Combine(folder,"settings.json"));
+                Check(selected.Mode==mode && board.Modes.Count(b=>(string)b.Tag=="active")==1 &&
+                    (string)board.Modes[mode].Tag=="active" && board.ActionPart("Preferred").IsVisible==(mode==4 || mode==2) &&
+                    (mode!=4 || selected.Preferred==1 && (string)board.Locks[1].Tag=="active"),"mode action and preference "+mode);
+                CheckRestoredFrame(desk);
+            }
+        }
+        static void CheckDashboardHistory(Desk desk,string folder) {
+            // Demo values only for the documentation images in the isolated UI suite.
+            var board=desk.Board;
+            board.Reset();
+            for(int i=0;i<47;i++) {
+                double up=Math.Round(3.4+1.7*Math.Sin(i*.56)+i%7*.34,1);
+                double down=Math.Round(12+5*Math.Cos(i*.45)+i%5*1.1+1.5*Math.Sin(i*1.39),1);
+                board.Sample(3,32,(long)(up*1048576),(long)(down*1048576),up+" MB/s",down+" MB/s","累计 86 MB","累计 1.3 GB");
+            }
+            Check(board.SampleCount==30,"bounded rolling history");
+            board.Status("正在运行","Good","系统代理未启用");
+            board.Write("PowerText","接管系统代理");
+            board.Write("Endpoint","127.0.0.1:7890");
+            board.Write("RelayRoute","Skydive.exe   →   统一入口 7890");
+            board.ColorText("RelayRoute","Good");
+            board.Write("RelayDetail","已启动，等待该进程新建连接。  ·  随应用启动");
+            board.ActionPart("Relay").Content="管理转发";
+            board.Write("Diagnostic","可通过端口 7890 验证转发，不会更改系统代理。");
+            board.ColorText("Diagnostic","Muted");
+            board.Write("Savings","直连 124 次   ·   回退 2 次   ·   缓存 18 项   ·   36 MB");
+            board.Footer("Antigravity   Clash Verge  ·  7892     按服务首选线路");
+            for(int i=0;i<3;i++)board.Protocol[i].Text="SOCKS5   ·   "+(7891+i);
+            board.Lane(0,"86 ms",3,"Good","回退首选",true);
+            board.Lane(1,"138 ms",3,"Good","按规则",false);
+            board.Lane(2,"246 ms",2,"Warning","按规则",false);
+            desk.ApplyLook(false);
+            Check(board.ActionPart("Theme").ToolTip.ToString().Contains("深色"),"light frame has dark action");
+            SaveView(desk,folder,"preview-light");
+            desk.ApplyLook(true);
+            Check(board.ActionPart("Theme").ToolTip.ToString().Contains("浅色"),"dark frame has light action");
+            SaveView(desk,folder,"preview-dark");
+            board.Reset();
+            Check(board.SampleCount==0,"clear metric history between sessions");
         }
         static void SaveView(Surface form,string folder,string name) {
+            if(form is Desk) {
+                var encoder=new System.Windows.Media.Imaging.PngBitmapEncoder();
+                encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(Frame((Desk)form)));
+                using(var stream=File.Create(Path.Combine(folder,name+".png")))encoder.Save(stream);
+                return;
+            }
             using(var bmp=new System.Drawing.Bitmap(form.Width,form.Height)) {
                 form.DrawToBitmap(bmp,form.ClientRectangle);
                 bmp.Save(Path.Combine(folder,name+".png"),System.Drawing.Imaging.ImageFormat.Png);
@@ -273,7 +528,7 @@ namespace ProxyHub {
         }
         static void CheckWindows(string folder) {
             string key=@"Software\ProxyHubTests-"+Guid.NewGuid().ToString("N");
-            var root=Microsoft.Win32.Registry.CurrentUser;
+            var root=TestRegistry.CurrentUser;
             try {
                 using(var k=root.CreateSubKey(key)) {
                     var sys=new SystemProxy(folder,key);
@@ -293,15 +548,18 @@ namespace ProxyHub {
         [STAThread]
         static int Main() {
             string desktopKey=@"Software\ProxyHubDesktopTests-"+Guid.NewGuid().ToString("N");
-            var registry=Microsoft.Win32.Registry.CurrentUser;
+            var registry=TestRegistry.CurrentUser;
             try {
+                TestSuites.Run();
                 registry.CreateSubKey(desktopKey).Dispose();
                 CheckFastPaths();
+                SkyRouteTests.Run();
                 using(var a=new Stub()) using(var b=new Stub()) using(var c=new Stub()) using(var e=new Engine()) {
                     var cfg=new Settings {Ports=new[]{a.Port,b.Port,c.Port}, Protocols=new[]{"http","http","http"},
                         TestUrl="http://test.invalid/ok",Rules="probe.invalid Clash",Port=25741};
                     string folder=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"core");
                     e.Start(folder,cfg);
+                    AgTests.Run(folder);
                     CheckSmart(cfg,e);
                     e.Test(cfg);
                     Thread.Sleep(350);
@@ -310,6 +568,9 @@ namespace ProxyHub {
                     Thread.Sleep(300);
                     var after=e.Read();
                     Check(after.Up>state.Up && after.Down>state.Down,"entry test counts bytes in both directions");
+                    var idle=e.Read(false);
+                    Check(after.HasTraffic && !idle.HasTraffic && idle.Up==0 && idle.Down==0 &&
+                        idle.Fast==after.Fast && idle.Delay.SequenceEqual(after.Delay),"tray keeps route health without connection details");
                     Console.WriteLine("delay "+String.Join(",",state.Delay));
                     long attempts=e.Read().Probes;
                     Probe(cfg.Port,"probe.invalid");
@@ -369,8 +630,20 @@ namespace ProxyHub {
                     initial.Protocols=cfg.Protocols;
                     e.Reload(initial);
                     Check(e.Read().Preferred.Length==3,"default rules");
+                    int beforeB=b.Hits,beforeC=c.Hits;
+                    Probe(initial.Port,AgRoute.Daily);
+                    Check(b.Hits==beforeB+1,"Antigravity main domain avoids direct route");
+                    e.SimulateDenial(folder);
+                    e.Read(false);
+                    Probe(initial.Port,AgRoute.License);
+                    Probe(initial.Port,AgRoute.Daily);
+                    Check(c.Hits==beforeC+2,"Antigravity both domains switched in real core");
+                    Probe(initial.Port,"gemini.google.com");
+                    Check(e.Read().Preferred[1]=="Clash","independent Gemini route");
                     e.Dispose();
-                    initial.Port=25742;
+                    initial.Port=Enumerable.Range(25742,64).First(p=>!cfg.Ports.Contains(p) && Engine.PortAvailable(p));
+                    using(var udpHeld=new UdpClient(new IPEndPoint(IPAddress.Loopback,initial.Port)))
+                        Check(!Engine.PortAvailable(initial.Port),"UDP collision blocks mixed port retry");
                     Settings.Save(Path.Combine(folder,"settings.json"),initial);
                     Settings.Save(Path.Combine(folder,"appearance.json"),new Appearance {Amber=true});
                     System.Windows.Forms.Application.SetUnhandledExceptionMode(System.Windows.Forms.UnhandledExceptionMode.ThrowException);
@@ -385,7 +658,9 @@ namespace ProxyHub {
                     var held=new TcpListener(IPAddress.Loopback,initial.Port);
                     held.ExclusiveAddressUse=true;
                     held.Start();
-                    using(var d=new Desk(folder,false,desktopKey)) using(var opt=new Options(initial)) {
+                    using(var d=new Desk(folder,false,desktopKey)) using(var opt=new Options(initial))
+                    using(var report=new RouteDialog(null,new Settings{Ports=new[]{7891,7892,7893}},true))
+                    using(var relay=new ProcessRelay(folder)) using(var processDialog=new ProcessDialog(relay,initial.Port,true)) {
                         using(var num=new ThemeNumber {Minimum=15,Maximum=3600,Value=99999})
                         using(var inp=new ThemeInput {Text="https://example.com/204"}) {
                             Check(num.Value==3600,"ThemeNumber clamps above max");
@@ -393,7 +668,7 @@ namespace ProxyHub {
                             Check(num.Value==15,"ThemeNumber clamps below min");
                             Check(inp.Text=="https://example.com/204","ThemeInput text roundtrip");
                         }
-                        foreach(var form in new System.Windows.Forms.Form[]{d,opt}) {
+                        foreach(var form in new System.Windows.Forms.Form[]{d,opt,processDialog,report}) {
                             form.ShowInTaskbar=false;
                             form.StartPosition=System.Windows.Forms.FormStartPosition.Manual;
                             form.Location=new System.Drawing.Point(-4000,-4000);
@@ -401,64 +676,82 @@ namespace ProxyHub {
                             form.Show();
                         }
                         for(int i=0;i<20;i++){System.Windows.Forms.Application.DoEvents();Thread.Sleep(50);}
-                        Check(d.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text.Contains("等待释放端口")),"wait without taking over occupied port");
+                        Check(d.Board.TextPart("Status").Text.Contains("等待释放端口"),"wait without taking over occupied port");
                         held.Stop();
                         for(int i=0;i<120;i++){System.Windows.Forms.Application.DoEvents();Thread.Sleep(50);}
-                        Check(d.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text.Contains("正在运行")),"desktop core startup");
-                        d.Controls.OfType<System.Windows.Forms.Button>().First(bn=>bn.Text=="测试入口").PerformClick();
+                        Check(d.Board.TextPart("Status").Text.Contains("正在运行"),"desktop core startup");
+                        Click(d.Board.ActionPart("Check"));
                         for(int i=0;i<35;i++){System.Windows.Forms.Application.DoEvents();Thread.Sleep(50);}
-                        Check(d.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text.Contains("测试通过")),"entry test from dashboard");
-                        for(int i=0;i<60 && !d.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text.Contains("正在运行"));i++){System.Windows.Forms.Application.DoEvents();Thread.Sleep(50);}
-                        Check(d.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text.Contains("正在运行")),"dashboard ready after test");
+                        Check(d.Board.TextPart("Diagnostic").Text.Contains("测试通过"),"entry test from dashboard");
+                        for(int i=0;i<60 && !d.Board.TextPart("Status").Text.Contains("正在运行");i++){System.Windows.Forms.Application.DoEvents();Thread.Sleep(50);}
+                        Check(d.Board.TextPart("Status").Text.Contains("正在运行"),"dashboard ready after test");
                         var original=File.ReadAllText(Path.Combine(folder,"settings.json"));
+                        var entryField=processDialog.Controls.OfType<ThemeNumber>().Single();
+                        var portInput=entryField.Controls.OfType<System.Windows.Forms.TextBox>().Single();
+                        portInput.Text="";
+                        Check(portInput.Text=="","relay port hints never commit incomplete edits");
+                        portInput.Text=initial.Port.ToString();
+                        Check(processDialog.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Text.Contains("是统一入口")),"process proxy highlights entry conflict");
+                        entryField.Value=relay.Port;
                         Check(d.Amber && opt.Amber,"dark theme on both surfaces");
+                        Check((string)d.Board.ActionPart("Relay").Content=="进程代理" &&
+                              processDialog.Controls.OfType<ActionButton>().Single(bn=>bn.Text=="启动转发").Enabled==ProcessRelay.Available &&
+                              !relay.Running,"process proxy manual start only");
                         Check(d.Text=="ProxyHub Desktop" && opt.Text.StartsWith(d.Text) &&
                             d.FormBorderStyle==System.Windows.Forms.FormBorderStyle.None && opt.FormBorderStyle==d.FormBorderStyle,"brand and integrated headers");
-                        Check(d.Controls.OfType<CaptionButton>().Count()==2 && opt.Controls.OfType<CaptionButton>().Single().CloseAction,"window actions");
-                        var takeover=d.Controls.OfType<ActionButton>().Single(btn=>btn.Symbol==Glyph.Power);
-                        takeover.PerformClick();
+                        Check(d.Board.ActionPart("Minimize")!=null && d.Board.ActionPart("Close")!=null && opt.Controls.OfType<CaptionButton>().Single().CloseAction,"window actions");
+                        Click(d.Board.ActionPart("Power"));
                         Check(new SystemProxy(folder,desktopKey).Owns(),"desktop takes over isolated proxy");
                         d.RenderAt(120);
-                        Check(d.Controls.OfType<ActionButton>().Single(btn=>btn.Text=="设置").BackColor==Surface.Orange,"accent settings");
-                        d.Controls.OfType<System.Windows.Forms.Button>().First(bn=>bn.Text=="浅色").PerformClick();
+                        Check(d.Controls.Count==1 && d.Controls[0]==d.Board,"one dashboard surface");
+                        Click(d.Board.ActionPart("Theme"));
                         Check(!d.Amber && !Appearance.Read(folder),"persist light theme");
                         CheckSwitches(d);
                         SaveView(d,folder,"light");
-                        d.Controls.OfType<System.Windows.Forms.Button>().First(bn=>bn.Text=="深色").PerformClick();
+                        Click(d.Board.ActionPart("Theme"));
                         Check(d.Amber && Appearance.Read(folder) && File.ReadAllText(Path.Combine(folder,"settings.json"))==original,"persist amber without network settings writes");
                         CheckSwitches(d);
                         CheckThemeFrames(d);
+                        CheckThemeGroup(d,opt,processDialog,report);
+                        CheckModalTheme(d,initial);
+                        CheckDashboardRestore(d);
                         Probe(initial.Port,"probe.invalid");
-                        Check(d.Controls.OfType<System.Windows.Forms.Button>().First(bn=>bn.Text=="智能分流").BackColor==Surface.Orange,"selected mode preserved");
+                        Check((string)d.Board.Modes[0].Tag=="active","selected mode preserved");
                         var compact=d.FitDpi(144,new System.Drawing.Size(1366,728));
-                        Check(compact<144 && compact*676/96<728,"small screen fit");
+                        Check(compact<144 && compact*Dashboard.DesignHeight/96<728,"small screen fit");
                         foreach(int dpi in new[]{96,compact,120,144,168,192,120}) {
                             d.RenderAt(dpi);opt.RenderAt(dpi);
-                            Check(d.ClientSize.Width==(960*dpi+48)/96 && opt.ClientSize.Width==(816*dpi+48)/96,"DPI layout "+dpi);
-                            CheckLayout(d,dpi,folder);
+                            Check(d.ClientSize.Width==(Dashboard.DesignWidth*dpi+48)/96 && opt.ClientSize.Width==(Options.WindowWidth*dpi+48)/96,"DPI layout "+dpi);
+                            CheckDashboardLayout(d,dpi,folder);
                             CheckLayout(opt,dpi,folder);
-                            var copy=d.Controls.OfType<System.Windows.Forms.Button>().First(bn=>bn.Text=="复制入口");
-                            Check(!d.Controls.OfType<System.Windows.Forms.Label>().Any(l=>l.Bounds.IntersectsWith(copy.Bounds)),"header button clear");
-                            Check(d.DragArea(new System.Drawing.Point(12,8)) && !d.DragArea(copy.Location)
-                                && d.Controls.OfType<CaptionButton>().All(btn=>!d.DragArea(btn.Location) && btn.BackColor==Surface.Header),
-                                "draggable header with separate action hit areas");
+                            processDialog.RenderAt(dpi);
+                            report.RenderAt(dpi);
+                            CheckLayout(report,dpi,folder);
+                            if(dpi==120) {
+                                SaveView(report,folder,"routing-report");
+                                report.ApplyLook(false);SaveView(report,folder,"routing-light");report.ApplyLook(true);
+                            }
+                            CheckLayout(processDialog,dpi,folder);
+                            if(dpi==120)SaveView(processDialog,folder,"process-proxy");
                         }
                         SaveView(d,folder,"main");
                         SaveView(opt,folder,"settings");
+                        CheckModes(d,folder);
+                        CheckDashboardHistory(d,folder);
                         Console.WriteLine("rendered, closing windows");
                         opt.Controls.OfType<CaptionButton>().Single().PerformClick();
                         Check(!opt.Visible,"settings close");
-                        d.Controls.OfType<CaptionButton>().First(btn=>!btn.CloseAction).PerformClick();
+                        Click(d.Board.ActionPart("Minimize"));
                         Check(d.WindowState==System.Windows.Forms.FormWindowState.Minimized,"minimize");
                         d.WindowState=System.Windows.Forms.FormWindowState.Normal;
-                        d.Controls.OfType<CaptionButton>().First(btn=>btn.CloseAction).PerformClick();
+                        Click(d.Board.ActionPart("Close"));
                         Check(!d.Visible && !d.IsDisposed,"close to tray");
                         Probe(initial.Port,"probe.invalid");
                         Check(true,"entry still routes from tray");
                         d.Show();
-                        var speed=d.Controls.OfType<ActionButton>().Single(btn=>btn.Symbol==Glyph.Speed);
-                        speed.PerformClick();
-                        Check(!speed.Enabled,"speed test started");
+                        var speed=d.Board.ActionPart("Speed");
+                        Click(speed);
+                        Check(!speed.IsEnabled,"speed test started");
                         d.Quit();
                         Check(!d.IsDisposed,"exit waits for in-flight test");
                         for(int i=0;!d.IsDisposed && i<140;i++){System.Windows.Forms.Application.DoEvents();Thread.Sleep(50);}

@@ -7,9 +7,7 @@ using System.Windows.Forms;
 namespace ProxyHub {
     // Native Windows icon font. Keep glyphs in one place for both themes and all DPIs.
     enum Glyph {
-        None=0, Gear=0xE713, Copy=0xE8C8, Theme=0xE706, Lock=0xE72E, Launch=0xE8A7,
-        Pulse=0xE9D9, Speed=0xEC4A, Power=0xE7E8, Clear=0xE74D,
-        Route=0xE8AB, Fast=0xE945, Backup=0xE895, Balance=0xE9E9
+        None=0, Pulse=0xE9D9, Power=0xE7E8
     }
 
     // Shared 60fps animation driver that stops automatically when idle (0% CPU when quiet).
@@ -47,7 +45,6 @@ namespace ProxyHub {
         internal Color Surround,DisabledText;
         internal Glyph Symbol;
         internal bool Accent;
-        internal bool Navigation;
         bool hover,pressed;
         float hoverT;
         readonly Func<bool> animStep;
@@ -105,32 +102,18 @@ namespace ProxyHub {
             var g=e.Graphics;
             g.Clear(Surround);
             var fg=Enabled?ForeColor:DisabledText;
-            bool quiet=Navigation || Symbol==Glyph.Lock || Symbol==Glyph.Launch;
-            bool selected=Navigation && Accent;
-            Color idle=quiet && !Accent?Surround:BackColor;
-            if(selected) {
-                idle=UiAnimator.Blend(Surround,BackColor,0.13f);
-                fg=BackColor;
-            }
-            Color bg=selected?UiAnimator.Blend(idle,BackColor,pressed?0.14f:hoverT*0.06f):
-                !Enabled?Surround:pressed?FlatAppearance.MouseDownBackColor:
-                UiAnimator.Blend(idle,FlatAppearance.MouseOverBackColor,hoverT);
-            if(!quiet || Accent || hoverT>0.01f) {
-                var border=quiet || Accent?bg:FlatAppearance.BorderColor;
-                Panel(g,ClientRectangle,Math.Max(4,Height/6),bg,border);
-            }
-            if(selected) {
-                int w=Math.Max(2,Height/14);
-                Panel(g,new Rectangle(0,Height/4,w,Height/2),w/2,fg,Color.Transparent);
-            }
+            Color bg=!Enabled?Surround:pressed?FlatAppearance.MouseDownBackColor:
+                UiAnimator.Blend(BackColor,FlatAppearance.MouseOverBackColor,hoverT);
+            Panel(g,ClientRectangle,Math.Max(5,Height/4),bg,Accent?bg:FlatAppearance.BorderColor);
             var flags=TextFormatFlags.SingleLine|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix;
             int size=Symbol==Glyph.None?0:Height/2, gap=size/2;
-            int left=Navigation?Height*2/5:(Width-TextRenderer.MeasureText(g,Text,Font,Size.Empty,flags).Width-size-gap)/2;
+            int left=(Width-TextRenderer.MeasureText(g,Text,Font,Size.Empty,flags).Width-size-gap)/2;
             var form = FindForm() as Surface;
             if(size>0 && form!=null) {
                 var icons=form.Icons;
                 var centered=flags|TextFormatFlags.HorizontalCenter;
-                TextRenderer.DrawText(g,((char)Symbol).ToString(),icons,new Rectangle(left-2,0,size+4,Height),fg,centered);
+                var glyph=(char)Symbol;
+                TextRenderer.DrawText(g,glyph.ToString(),icons,new Rectangle(left-2,0,size+4,Height),fg,centered);
             }
             int start=left+size+gap;
             TextRenderer.DrawText(g,Text,Font,new Rectangle(start,0,Width-start,Height),fg,flags);

@@ -9,22 +9,34 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using WButton=System.Windows.Controls.Button;
 using Timer = System.Windows.Forms.Timer;
 
 namespace ProxyHub {
     static class Program {
+        internal static string DataDirectory() {
+#if PROXYHUB_PORTABLE
+            return Path.Combine(Application.StartupPath,"data");
+#else
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ProxyHub");
+#endif
+        }
         [STAThread]
         public static void Main(string[] args) {
+            if(args.Length>0 && args[0]==ProcessRelay.Argument) {
+                Environment.ExitCode=ProcessRelay.Worker(args);
+                return;
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool first;
             using (var one = new Mutex(true,@"Local\proxy-hub-desktop",out first)) {
                 if (!first) { MessageBox.Show(Brand.Name+" 已在运行，请从通知区域打开。",Brand.Name);return; }
-                string home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ProxyHub");
+                string home=DataDirectory();
                 try {
                     Directory.CreateDirectory(home);
-                    using(var desk=new Desk(home,args.Contains("--tray"))) Application.Run(desk);
-                } catch(Exception ex) { MessageBox.Show(ex.Message,Brand.Name); }
+                    using(var desk=new Desk(home,args.Contains("--tray"),null,args.Contains("--process-proxy"))) Application.Run(desk);
+                } catch(Exception ex) { Environment.ExitCode=1;MessageBox.Show(ex.Message,Brand.Name); }
             }
         }
     }
@@ -33,20 +45,21 @@ namespace ProxyHub {
         const int ActivePollMs=2000, IdlePollMs=10000;
         readonly string home,config;
         readonly SystemProxy proxy;
+        readonly ProcessRelay processRelay;
+        internal readonly Dashboard Board;
+        readonly WButton processButton;
+        readonly ToolStripMenuItem processMenu;
+        bool processDialogOpen,processActive;
+        bool startingRelay,showRelay;
+        string relayIssue;
         readonly TaskScheduler ui;
         readonly Timer timer=new Timer { Interval=ActivePollMs };
         readonly NotifyIcon tray;
-        readonly ActionButton theme;
+        readonly WButton theme;
         readonly ToolStripMenuItem themeMenu;
         readonly TrayRenderer trayMenu=new TrayRenderer();
-        readonly Label status,route,endpoint,footer,preference,savings,diagnostic;
-        readonly Label[] statTitles=new Label[4], stats=new Label[4];
-        readonly Label[] line=new Label[3];
-        readonly Label[] latency=new Label[3], role=new Label[3];
-        readonly ActionButton test,toggle,options,check,clear;
-        readonly CheckBox priority;
-        readonly ActionButton[] locks=new ActionButton[3], modes=new ActionButton[5];
-        readonly ComboBox preferred;
+        readonly WButton test,toggle,options,check,clear;
+        readonly System.Windows.Controls.CheckBox priority;
 
         static readonly string[] apps={@"Phantom\phantom.exe",@"Clash Verge\clash-verge.exe",@"v2rayN\v2rayN.exe"};
         static void OpenClient(int index) {
@@ -73,164 +86,216 @@ namespace ProxyHub {
         string proxyDesc="系统代理未启用";
         long lastUpBytes,lastDownBytes,lastRateTicks,upRate,downRate;
         const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
-        bool InFlight {get{return applying||polling||testing||checking;}}
+        bool InFlight {get{return applying||polling||testing||checking||startingRelay;}}
 
-        public Desk(string folder,bool minimized,string testKey=null) : base(Brand.Name,960,676) {
+        public Desk(string folder,bool minimized,string testKey=null,bool showProcessProxy=false) : base(Brand.Name,Dashboard.DesignWidth,Dashboard.DesignHeight) {
             ui=TaskScheduler.FromCurrentSynchronizationContext();
             home=folder;config=Path.Combine(home,"settings.json");proxy=new SystemProxy(home,testKey);
+            processRelay=new ProcessRelay(home);
             string startupKey=testKey??RunKey;
             proxy.Restore();
             proxy.Inspect(Settings.DefaultPort,out proxyOwned,out proxyDesc);
             cfg=Settings.Load(config);
             proxy.Inspect(cfg.Port,out proxyOwned,out proxyDesc);
 
-            Add(new Wordmark {Font=new Font("Segoe UI",17.5f,FontStyle.Bold)},24,10,344,40);
-            status=L("正在准备",24,52,350,24,Sea,9.5f);
-            Divider(383,19,1,50);
-            endpoint=L("",406,18,182,28,Ink,12,true);
-            L("HTTP  /  SOCKS5   ·   仅本机",406,47,182,20,Muted,9);
-            B("复制入口",600,38,108,delegate {
-                try {Clipboard.SetText(endpoint.Text);SetText(footer,"已复制本机入口 "+endpoint.Text+"。");}catch(Exception ex){Warn(ex.Message);}
-            },false,Glyph.Copy,36);
-            theme=B("",724,38,92,ChangeTheme,false,Glyph.Theme,36);
-            options=B("设置",832,38,106,delegate {
-                using(var o=new Options(cfg,Amber)) if(o.ShowDialog(this)==DialogResult.OK)Apply(o.Result);
-            },true,Glyph.Gear,36);
-            options.AccessibleName="设置，端口与规则";
-            options.Font=new Font("Microsoft YaHei UI",10.5f,FontStyle.Bold);
-            Sheet(0,0,960,88,Ink);
-            InstallCaption(88);
-
-            var captions=new[]{"可用线路","当前连接","累计上传","累计下载"};
-            var iconFont=new Font(IconFontName,15);
-            var icons=new[]{"\uE839","\uE968","\uE898","\uE896"};
-            Sheet(22,104,916,76,Color.White);
-            for(int i=0;i<stats.Length;i++) {
-                int x=22+i*229;
-                if(i>0)Divider(x,120,1,44);
-                var icon=L(icons[i],x+20,119,30,46,Muted);
-                icon.Font=iconFont;
-                statTitles[i]=L(captions[i],x+58,114,160,21,Muted,9);
-                stats[i]=L("—",x+58,135,160,35,Ink,15,true);
-            }
-
-            Sheet(22,196,206,362,Color.White);
-            L("调度模式",39,207,168,30,Ink,11,true);
-            var modeFont=new Font("Microsoft YaHei UI",10.5f);
-            var symbols=new[]{Glyph.Route,Glyph.Fast,Glyph.Backup,Glyph.Balance,Glyph.Lock};
-            for(int i=0;i<symbols.Length;i++) {
+            Board=new Dashboard();
+            Controls.Add(Board);
+            Board.Drag=delegate {MoveFromHeader(false);};
+            Board.SystemMenu=delegate {MoveFromHeader(true);};
+            Board.Bind("Close",Close);
+            Board.Bind("Minimize",delegate {WindowState=FormWindowState.Minimized;});
+            Board.Bind("Copy",delegate {
+                string address=Board.TextPart("Endpoint").Text;
+                try {Clipboard.SetText(address);Board.Write("Diagnostic","已复制本机入口 "+address);}
+                catch(Exception ex){Warn(ex.Message);}
+            });
+            theme=Board.Bind("Theme",ChangeTheme);
+            options=Board.Bind("Settings",delegate {
+                using(var o=new Options(cfg,Amber)) if(ShowPanel(o)==DialogResult.OK)Apply(o.Result);
+            });
+            for(int i=0;i<5;i++) {
                 int k=i;
-                modes[i]=B(Settings.Modes[i],35,247+49*i,180,delegate {Change(k,cfg.Preferred);},false,symbols[i],40);
-                modes[i].Font=modeFont;
-                modes[i].Navigation=true;
+                Board.Modes[i].Click+=delegate {Change(k,cfg.Preferred);};
             }
-            Divider(40,497,170);
-            preference=L("首选线路",38,510,61,30,Muted,9);
-            preferred=Pick(Settings.Labels,cfg.Preferred,102,513,110);
-            preferred.SelectionChangeCommitted+=delegate {Change(cfg.Mode,preferred.SelectedIndex);};
-
-            Sheet(244,196,694,256,Color.White);
-            L("上游线路",264,207,155,30,Ink,11,true);
-            L("延迟",446,208,106,28,Muted,9);
-            L("当前用途",576,208,116,28,Muted,9);
-            test=B("上游测速",796,205,122,TestLines,false,Glyph.Speed,34);
+            Board.PickPreferred=k=>Change(cfg.Mode,k);
+            test=Board.Bind("Speed",TestLines);
             for(int i=0;i<3;i++) {
-                int k=i,y=248+66*i;
-                Divider(266,y,650);
-                L(Settings.Labels[i],264,y+7,160,27,Ink,11,true);
-                line[i]=L("",264,y+34,160,24,Muted,9);
-                latency[i]=L("等待测速",446,y+17,118,32,Muted,9.5f,true);
-                role[i]=L("",576,y+17,114,32,Muted);
-                locks[i]=B("锁定",704,y+15,98,delegate {Change(4,k);},false,Glyph.Lock,36);
-                B("打开",818,y+15,100,delegate {
-                    try {OpenClient(k);} catch(Exception ex){Warn(ex.Message);}
-                },false,Glyph.Launch,36);
+                int k=i;
+                Board.Locks[i].Click+=delegate {Change(4,k);};
+                Board.Launch[i].Click+=delegate {try {OpenClient(k);} catch(Exception ex){Warn(ex.Message);}};
             }
-
-            Sheet(244,468,694,90,Color.White);
-            priority=Add(new ThemeCheck {Text="直连优先",Font=new Font("Microsoft YaHei UI",10.5f,FontStyle.Bold)},266,479,124,32);
+            priority=Board.Part<System.Windows.Controls.CheckBox>("Priority");
             priority.Click+=delegate {
-                var next=cfg.Copy();next.DirectFirst=priority.Checked;Apply(next);
+                var next=cfg.Copy();next.DirectFirst=priority.IsChecked==true;Apply(next);
             };
-            route=L("",403,478,515,33,Ink);
-            savings=L("",264,514,511,32,Muted);
-            clear=B("清除缓存",796,512,122,delegate {
+            clear=Board.Bind("Clear",delegate {
                 if(engine!=null)engine.ClearCache();
-                SetText(diagnostic,"已清除直连判断缓存。新连接将重新检测。");
-            },false,Glyph.Clear,36);
-
-            check=B("测试入口",22,575,128,delegate {Poll(false,true);},false,Glyph.Pulse,42);
-            diagnostic=L("",165,572,397,48,Muted,9);
-            var launch=Add(new ThemeCheck {Text="登录时启动"},580,580,148,32);
+                Board.Write("Diagnostic","已清除直连判断缓存。新连接将重新检测。");
+            });
+            processButton=Board.Bind("Relay",OpenProcessDialog);
+            check=Board.Bind("Check",delegate {Poll(false,true);});
+            var launch=Board.Part<System.Windows.Controls.CheckBox>("Autostart");
             using(var k=Registry.CurrentUser.OpenSubKey(startupKey))
-                launch.Checked=k!=null && (k.GetValue("ProxyHub") as string)==StartupCommand;
+                launch.IsChecked=k!=null && (k.GetValue("ProxyHub") as string)==StartupCommand;
             launch.Click+=delegate {
                 try {
                     using(var k=Registry.CurrentUser.CreateSubKey(startupKey)) {
-                        if(launch.Checked)k.SetValue("ProxyHub",StartupCommand);
+                        if(launch.IsChecked==true)k.SetValue("ProxyHub",StartupCommand);
                         else k.DeleteValue("ProxyHub",false);
                     }
-                } catch(Exception ex){launch.Checked=!launch.Checked;Warn(ex.Message);}
+                } catch(Exception ex){launch.IsChecked=launch.IsChecked!=true;Warn(ex.Message);}
             };
-            toggle=B("接管系统代理",750,575,188,delegate {
+            toggle=Board.Bind("Power",delegate {
                 try {
                     if(proxy.Owns()) proxy.Restore();
                     else if(engine!=null && engine.Running) proxy.Apply(cfg.Port);
                     proxy.Inspect(cfg.Port,out proxyOwned,out proxyDesc);
                     Sync();
                 } catch(Exception ex){Warn(ex.Message);}
-            },true,Glyph.Power,42);
-            Divider(22,633,916);
-            footer=L("正在启动独立核心…",21,638,918,30,Muted,9);
+            });
+            Board.Bind("Report",OpenReport);
+            Board.Footer("正在启动独立核心…");
             var menu=new ContextMenuStrip();
             menu.Items.Add("打开 "+Brand.Name,null,delegate {Reveal();});
             themeMenu=new ToolStripMenuItem("",null,delegate {ChangeTheme();});
             menu.Items.Add(themeMenu);
             menu.Items.Add("全部测速",null,delegate {TestLines();});
+            menu.Items.Add("分流诊断",null,delegate {Reveal();OpenReport();});
+            processMenu=new ToolStripMenuItem("进程代理",null,delegate {Reveal();OpenProcessDialog();});
+            menu.Items.Add(processMenu);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出并还原",null,delegate {Quit();});
             tray=new NotifyIcon {Text=Brand.Name,ContextMenuStrip=menu};
-            DisplayTheme(Appearance.Read(home));
+            ApplyLook(Appearance.Read(home));
             tray.Visible=true;
             tray.DoubleClick+=delegate {Reveal();};
+            SyncProcessRelay(true);
             VisibleChanged+=ResizeOrShow;
             Resize+=ResizeOrShow;
             timer.Tick+=delegate {
+                SyncProcessRelay();
                 if(waitingForPort) {
                     if(!applying && !exiting && Engine.PortAvailable(cfg.Port)) Apply(cfg);
                 } else Poll(false);
             };
-            Shown+=delegate { if(minimized) Hide(); UpdatePollCadence(); Apply(cfg); };
+            Shown+=delegate {
+                if(minimized)Hide();
+                UpdatePollCadence();
+                showRelay=showProcessProxy && !minimized;
+                Apply(cfg);
+            };
             Sync();
+        }
+        void OpenReport() {
+            if(ClosingNow || applying || engine==null || !engine.Running)return;
+            using(var dialog=new RouteDialog(engine,cfg,Amber))ShowPanel(dialog);
+        }
+        void OpenProcessDialog() {
+            if(ClosingNow || processDialogOpen || applying || startingRelay)return;
+            processDialogOpen=true;
+            try {
+                var current=engine;
+                var settings=cfg;
+                using(var dialog=new ProcessDialog(processRelay,cfg.Port,Amber,delegate {
+                    if(current==null || !current.Running)throw new InvalidOperationException("请等待统一入口就绪后重试。");
+                    return current.PrepareSky(settings);
+                }))ShowPanel(dialog);
+                relayIssue=null;
+            } finally {
+                processDialogOpen=false;
+                if(!ClosingNow) {
+                    SyncProcessRelay(true);
+                    if(!processRelay.Running)ReleaseSky();
+                }
+            }
+        }
+        void ReleaseSky() {
+            var current=engine;
+            var settings=cfg;
+            if(current==null || !current.SkyEnabled || !current.Running)return;
+            Task.Run(()=>current.ReleaseSky(settings)).ContinueWith(t=>{
+                if(t.IsFaulted && !ClosingNow)Board.Write("RelayDetail","关闭专用入口失败，请检查核心状态。");
+            },ui);
+        }
+        async void StartupRelay() {
+            if(ClosingNow || startingRelay || processDialogOpen || !processRelay.TakeStartup())return;
+            startingRelay=true;
+            var current=engine;
+            var settings=cfg;
+            try {
+                Sync();
+                Board.Write("RelayDetail","正在检查统一入口，等待 Windows 授权…");
+                ProcessRelay.ValidatePath(processRelay.Name,processRelay.Port,settings.Port,true,true);
+                if(!ProcessRelay.Available)throw new InvalidOperationException("缺少进程代理组件。");
+                await Task.Run(delegate {
+                    int pid=current.PrepareSky(settings);
+                    processRelay.Start("Skydive.exe",settings.Port,settings.Port,pid,true);
+                });
+                relayIssue=null;
+            } catch(Exception ex) {
+                relayIssue=ex.Message;
+                if(!ClosingNow) {
+                    ReleaseSky();
+                    if(!Visible || WindowState==FormWindowState.Minimized)
+                        tray.ShowBalloonTip(5000,"Skydive 转发未启动",relayIssue,ToolTipIcon.Warning);
+                }
+            } finally {
+                startingRelay=false;
+                if(!ClosingNow) {SyncProcessRelay(true);Sync();ShowRelayIfRequested();}
+                else if(exiting && !IsDisposed && !InFlight)Close();
+            }
+        }
+        void ShowRelayIfRequested() {
+            if(!showRelay || startingRelay || applying || ClosingNow)return;
+            showRelay=false;
+            BeginInvoke(new Action(OpenProcessDialog));
+        }
+        void SyncProcessRelay(bool force=false) {
+            bool active=processRelay.Running;
+            if(active)Board.Write("RelayDetail",processRelay.Status+(processRelay.AutoStart?"  ·  随应用启动":""));
+            if(!force && active==processActive)return;
+            if(processActive && !active && !processDialogOpen && !force) {
+                relayIssue="转发已停止，请检查入口或重新启动转发。";
+                ReleaseSky();
+            }
+            processActive=active;
+            string name=processRelay.Name;
+            if(name.Length>28)name=name.Substring(0,22)+"…"+name.Substring(name.Length-4);
+            string destination=processRelay.ViaHub?"统一入口 "+processRelay.Port:"127.0.0.1:"+processRelay.Port;
+            Board.Write("RelayRoute",(active?"":"未开启   ·   ")+name+"   →   "+destination);
+            Board.ColorText("RelayRoute",active?"Good":"Muted");
+            if(!active)Board.Write("RelayDetail",relayIssue??(!ProcessRelay.Available?"当前版本未安装进程代理组件":
+                processRelay.AutoStart?"已设置随 ProxyHub 启动转发":"开启后仅转发该程序的新连接，无需 TUN"));
+            Board.ColorText("RelayDetail",!active && relayIssue!=null?"Warning":"Muted");
+            processButton.Content=active?"管理转发":"进程代理";
+            Dashboard.Describe(processButton,active?"管理 "+processRelay.Name+" 的转发":"进程代理，单独转发指定程序");
+            processMenu.Text=active?"进程代理 · "+processRelay.Name+" → "+processRelay.Port:"进程代理";
         }
         void ResizeOrShow(object sender,EventArgs e) {
             UpdatePollCadence();
+            if(!Visible || WindowState==FormWindowState.Minimized)lastRateTicks=0;
             if(Visible && WindowState!=FormWindowState.Minimized && engine!=null && engine.Running && !applying && !polling &&
                 (lastRateTicks==0 || DateTime.UtcNow.Ticks-lastRateTicks>TimeSpan.TicksPerMillisecond*ActivePollMs))
                 Poll(false);
         }
 
-        static void SetText(Control c, string value) {
-            if(c.Text!=value) c.Text=value;
-        }
         void UpdatePollCadence() {
             int next=(!Visible || WindowState==FormWindowState.Minimized)?IdlePollMs:ActivePollMs;
             if(timer.Interval!=next) timer.Interval=next;
         }
         static string StartupCommand {get{return "\""+Application.ExecutablePath+"\" --tray";}}
         void Reveal(){Show();WindowState=FormWindowState.Normal;Activate();}
-        void DisplayTheme(bool amber) {
-            theme.Text=amber?"浅色":"深色";
-            theme.AccessibleName="切换到"+theme.Text+"主题";
-            ApplyLook(amber);
-            themeMenu.Text=theme.AccessibleName;
+        protected override void RefreshThemeActions() {
+            Board.Palette(Amber);
+            themeMenu.Text=theme.ToolTip.ToString();
             tray.Icon=Icon;
             trayMenu.Amber=Amber;
             tray.ContextMenuStrip.Renderer=trayMenu;
+            tray.ContextMenuStrip.Invalidate(true);
         }
         void ChangeTheme() {
             bool next=!Amber;
-            DisplayTheme(next);
+            ApplyLook(next);
             try {Settings.Save(Path.Combine(home,"appearance.json"),new Appearance {Amber=next});}
             catch(Exception){Warn("暂时无法保存主题偏好，本次切换仍然有效。");}
         }
@@ -248,60 +313,60 @@ namespace ProxyHub {
             "只使用锁定线路，失效时不自动切换。"};
         void Sync(bool statusOnly=false, Settings preview=null) {
             if(ClosingNow)return;
-            Settings view=preview??cfg;
+            processButton.IsEnabled=processMenu.Enabled=!applying && !startingRelay;
+            var view=preview??cfg;
             bool ready=engine!=null && engine.Running;
-            SetText(toggle,proxyOwned?"还原系统代理":"接管系统代理");
-            toggle.Enabled=!applying && (proxyOwned || ready);
-            SetText(status,waitingForPort?"●  等待释放端口 "+view.Port:
-                applying?"●  正在更新…":
-                ready?"●  正在运行    ·    "+proxyDesc:"○  未启动");
-            Tint(status,waitingForPort?WarnTone:ready?Sea:Muted);
-            if(statusOnly && ready && !waitingForPort) {
-                test.Enabled=!applying && !testing;
-                check.Enabled=ready && !applying && !checking;
-                return;
-            }
-            priority.Checked=view.DirectFirst;
-            priority.Enabled=!applying && view.Mode==0;
-            clear.Enabled=!applying && ready && view.UseSmart;
-            if(!view.UseSmart)SetText(savings,view.Mode==0?"直连优先已关闭":"切换到智能分流后可启用直连优先。");
-            check.Enabled=ready && !applying && !checking;
-            SetText(test,waitingForPort?"立即重试":ready?"上游测速":"重新启动");
-            test.Enabled=!applying && !testing;
-            options.Enabled=!applying;
-            SetText(endpoint,"127.0.0.1:"+view.Port);
-            SetText(route,waitingForPort?"可先在「设置」中设置三个客户端的新端口。":
-                view.UseSmart?"优先匹配规则，其他连接直连失败后再走代理。":ModeHints[view.Mode]);
+            Board.Write("PowerText",proxyOwned?"还原系统代理":"接管系统代理");
+            toggle.IsEnabled=!applying && (proxyOwned || ready);
+            Board.Status(waitingForPort?"等待释放端口 "+view.Port:applying?"正在更新…":ready?"正在运行":"未启动",
+                waitingForPort?"Warning":ready?"Good":"Muted",proxyDesc);
+            test.IsEnabled=!applying && !testing;
+            check.IsEnabled=ready && !applying && !checking;
+            check.Content=checking?"测试中…":"测试入口";
+            Board.Write("SpeedText",testing?"测速中…":waitingForPort?"立即重试":ready?"上游测速":"重新启动");
+            if(statusOnly && ready && !waitingForPort)return;
+            priority.IsChecked=view.DirectFirst;
+            priority.IsEnabled=!applying && view.Mode==0;
+            clear.IsEnabled=!applying && ready && view.UseSmart;
+            if(!view.UseSmart)Board.Write("Savings",view.Mode==0?"直连优先已关闭":"切换到智能分流后可启用直连优先。");
+            options.IsEnabled=!applying && !startingRelay;
+            Board.Write("Endpoint","127.0.0.1:"+view.Port);
+            Board.Write("Hint",waitingForPort?"可在设置中调整入口端口。":
+                view.UseSmart?"先按规则分流，其他连接直连失败后转入代理。":ModeHints[view.Mode]);
             if(waitingForPort) {
-                SetText(diagnostic,"入口尚未启动，无法转发流量。");
-                SetText(statTitles[2],"累计上传");
-                SetText(statTitles[3],"累计下载");
-                for(int i=0;i<3;i++){
-                    SetText(latency[i],"未测速"); Tint(latency[i],Muted);
-                    SetText(role[i],"—"); Tint(role[i],Muted);
-                }
+                Board.Write("Diagnostic","入口尚未启动，无法转发流量。");
+                Board.Reset();
+                for(int i=0;i<3;i++)Board.Lane(i,"未测速",0,"Muted","—",false);
             }
             for(int i=0;i<5;i++) {
-                StyleButton(modes[i],view.Mode==i);
-                modes[i].Enabled=!applying;
+                Board.Modes[i].Tag=view.Mode==i?"active":null;
+                Board.Modes[i].IsEnabled=!applying && !startingRelay;
             }
-            if(preferred.SelectedIndex!=view.Preferred) preferred.SelectedIndex=view.Preferred;
-            preferred.Enabled=!applying && (view.Mode==2 || view.Mode==4);
-            SetText(preference,view.Mode==4?"锁定线路":"首选线路");
+            Board.Write("PreferredName",Settings.Labels[view.Preferred]);
+            Board.Write("PreferredLabel",view.Mode==4?"锁定线路":"首选线路");
+            Board.Part<System.Windows.FrameworkElement>("PreferredBox").Visibility=
+                view.Mode==2 || view.Mode==4?System.Windows.Visibility.Visible:System.Windows.Visibility.Collapsed;
+            Board.ActionPart("Preferred").IsEnabled=!applying && !startingRelay;
             for(int i=0;i<3;i++) {
-                SetText(line[i],view.Protocols[i].ToUpperInvariant()+"   ·   "+view.Ports[i]);
-                locks[i].Enabled=!applying;
-                StyleButton(locks[i],view.Mode==4 && view.Preferred==i);
+                Board.Protocol[i].Text=view.Protocols[i].ToUpperInvariant()+"   ·   "+view.Ports[i];
+                Board.Locks[i].IsEnabled=!applying && !startingRelay;
+                Board.Locks[i].Tag=view.Mode==4 && view.Preferred==i?"active":null;
             }
         }
         void Apply(Settings next) {
             if(exiting)return;
-            if(applying){pending=next;return;}
+            if(startingRelay)return;
+            if(processRelay.Running && ((processRelay.ViaHub?next.Port!=processRelay.Port:next.Port==processRelay.Port) ||
+                next.Port==34010 || next.Port==34011 || next.Ports.Any(p=>p==34010 || p==34011))) {
+                Warn("该端口正用于进程代理，请选择其他入口端口。");
+                return;
+            }
+            if(applying || polling){pending=next;return;}
             applying=true;
             stateEpoch++;
             bool samePort=engine!=null && engine.Running && next.Port==cfg.Port;
             Sync(false,samePort?next:cfg);
-            SetText(footer,"正在应用配置…");
+            Board.Footer("正在应用配置…");
             bool ownedNow=proxyOwned;
             string descNow=proxyDesc;
             bool restarted=false;
@@ -324,21 +389,32 @@ namespace ProxyHub {
                 work.GetAwaiter().GetResult();
                 cfg=next;listeners=null;failures=0;ok=true;waitingForPort=false;
                 proxyOwned=ownedNow;proxyDesc=descNow;
-                if(restarted) {lastRateTicks=0;upRate=0;downRate=0;}
-                Tint(diagnostic,Muted);
-                SetText(diagnostic,"通过 "+cfg.Port+" 测试转发，不修改系统代理。");
+                if(restarted) {
+                    lastRateTicks=0;upRate=0;downRate=0;
+                    Board.Reset();
+                }
+                Board.ColorText("Diagnostic","Muted");
+                Board.Write("Diagnostic",cfg.StartupNote??("可通过端口 "+cfg.Port+" 验证转发，不会更改系统代理。"));
+                cfg.StartupNote=null;
                 Settings.Save(config,cfg);
             } catch(PortBusyException ex) {
                 if(engine!=null && engine.Running) {
-                    SetText(footer,"新端口 "+next.Port+" 不可用。当前入口仍为 "+cfg.Port+"，请释放新端口后重新应用。");
+                    Board.Footer("新端口 "+next.Port+" 不可用。当前入口仍为 "+cfg.Port+"，请释放新端口后重新应用。");
                 } else {
-                    cfg=next;waitingForPort=true;SetText(footer,ex.Message);
+                    cfg=next;waitingForPort=true;Board.Footer(ex.Message);
                     try {Settings.Save(config,cfg);} catch(Exception err){Warn(err.Message);}
                     timer.Start();
                 }
-            } catch(Exception ex){SetText(footer,ex.Message);Reveal();Warn(ex.Message);}
+            } catch(Exception ex){Board.Footer(ex.Message);Reveal();Warn(ex.Message);}
             finally {FinishApply();}
-            if(ok && !ClosingNow) {timer.Start();if(!applying && !polling)Poll(false);}
+            if(ok && !ClosingNow) {
+                timer.Start();
+                if(!applying && !polling) {
+                    StartupRelay();
+                    ShowRelayIfRequested();
+                    if(!startingRelay)Poll(false);
+                }
+            }
         }
         static string Bytes(long n) {
             if(n<1024) return n+" B";
@@ -359,29 +435,33 @@ namespace ProxyHub {
             if(engine==null || !engine.Running) {
                 timer.Stop();
                 try {proxy.Restore();proxy.Inspect(cfg.Port,out proxyOwned,out proxyDesc);}catch(Exception ex){Warn(ex.Message);}
-                Sync();SetText(footer,"核心已停止，请检查端口后重新启动。");Reveal();return;
+                Sync();Board.Footer("核心已停止，请检查端口后重新启动。");Reveal();return;
             }
             polling=true;
             if(manual) testing=true;
             if(throughEntry) checking=true;
             int epoch=stateEpoch;
-            if(manual){Sync();SetText(footer,"正在通过三个上游测速…");}
-            if(throughEntry){Sync();Tint(diagnostic,Muted);SetText(diagnostic,"正在通过 127.0.0.1:"+cfg.Port+" 测试实际转发…");}
+            if(manual){Sync();Board.Footer("正在通过三个上游测速…");}
+            if(throughEntry){Sync();Board.ColorText("Diagnostic","Muted");Board.Write("Diagnostic","正在通过 127.0.0.1:"+cfg.Port+" 测试实际转发…");}
             int result=0;
             string problem=null;
             bool ownedNow=proxyOwned;
             string descNow=proxyDesc;
             bool[] nowListeners=null;
+            bool includeTraffic=manual || throughEntry || (Visible && WindowState!=FormWindowState.Minimized);
+            var snapshot=cfg;
+            var current=engine;
+            var previous=listeners;
             Task.Run(delegate {
-                nowListeners=Peer.Listening(cfg.Ports);
-                if(manual || (listeners!=null && !nowListeners.SequenceEqual(listeners))) engine.Test(cfg);
+                nowListeners=Peer.Listening(snapshot.Ports);
+                if(manual || (previous!=null && !nowListeners.SequenceEqual(previous))) current.Test(snapshot);
                 if(throughEntry) {
-                    try {result=engine.CheckEntry(cfg);}
+                    try {result=current.CheckEntry(snapshot);}
                     catch(WebException ex){problem=ex.Status.ToString();}
                     catch(Exception){problem="无法完成请求";}
                 }
-                proxy.Inspect(cfg.Port,out ownedNow,out descNow);
-                return engine.Read();
+                proxy.Inspect(snapshot.Port,out ownedNow,out descNow);
+                return current.Read(includeTraffic);
             }).ContinueWith(work=>FinishPoll(work,epoch,manual,throughEntry,result,problem,ownedNow,descNow,nowListeners),ui);
         }
         void FinishPoll(Task<State> work,int epoch,bool manual,bool throughEntry,int result,string problem,bool ownedNow,string descNow,bool[] nowListeners) {
@@ -391,14 +471,19 @@ namespace ProxyHub {
                 if(epoch==stateEpoch) {
                     if(nowListeners!=null) listeners=nowListeners;
                     proxyOwned=ownedNow;proxyDesc=descNow;
+                    failures=0;
+                    if(!state.HasTraffic) {
+                        if(Visible && WindowState!=FormWindowState.Minimized)
+                            BeginInvoke(new Action(delegate {if(!ClosingNow && !polling && !applying)Poll(false);}));
+                        return;
+                    }
                     if(throughEntry) {
                         bool success=result>=200 && result<300;
-                        Tint(diagnostic,success?Sea:Color.Firebrick);
-                        SetText(diagnostic,DateTime.Now.ToString("HH:mm:ss")+"    入口 "+cfg.Port+
+                        Board.ColorText("Diagnostic",success?"Good":"Danger");
+                        Board.Write("Diagnostic",DateTime.Now.ToString("HH:mm:ss")+"    入口 "+cfg.Port+
                             (success?" 测试通过，":" 测试未通过，")+(problem??("HTTP "+result))+
                             (success?"，已验证转发。":"。请核对线路、协议和测速地址。"));
                     }
-                    failures=0;
                     int count=0;
                     string primary=cfg.Mode==4?Settings.Names[cfg.Preferred]:
                         cfg.Mode==2?state.Preferred[cfg.Preferred]:state.Fast;
@@ -408,19 +493,16 @@ namespace ProxyHub {
                         bool good=hasListener && d>0;
                         if(good) count++;
                         string latText=!hasListener?"未监听":d<0?"等待测速":d==0?"测速失败":d+" ms";
-                        Color latColor=good?(d<150?Sea:d<400?WarnTone:Color.Firebrick):d==0 && hasListener?Color.Firebrick:Muted;
-                        SetText(latency[i],good?"●  "+latText:latText);
-                        Tint(latency[i],latColor);
-
+                        string tone=good?(d<150?"Good":d<400?"Warning":"Danger"):d==0 && hasListener?"Danger":"Muted";
                         string roleText=cfg.Mode==3?(good?"参与均衡":"—"):
                             Settings.Names[i]==primary?(cfg.Mode==4?"已锁定":cfg.UseSmart?"回退首选":cfg.Mode==0?"默认出口":"已选中"):
                             cfg.Mode==4?"—":!good?"—":cfg.Mode==0?"按规则":"备用";
                         bool isPrimaryRole=roleText=="已锁定" || roleText=="回退首选" || roleText=="默认出口" || roleText=="已选中";
-                        SetText(role[i],roleText);
-                        Tint(role[i],isPrimaryRole?AccentTone:Muted);
+                        Board.Lane(i,latText,!good?0:d<150?3:d<400?2:1,tone,roleText,isPrimaryRole);
                     }
                     long nowTicks=DateTime.UtcNow.Ticks;
-                    if(lastRateTicks>0) {
+                    bool baseline=lastRateTicks<=0;
+                    if(!baseline) {
                         double dt=(nowTicks-lastRateTicks)/10000000.0;
                         if(dt>0.25 && state.Up>=lastUpBytes && state.Down>=lastDownBytes) {
                             upRate=(long)((state.Up-lastUpBytes)/dt);
@@ -428,22 +510,24 @@ namespace ProxyHub {
                         } else { upRate=0; downRate=0; }
                     }
                     lastUpBytes=state.Up; lastDownBytes=state.Down; lastRateTicks=nowTicks;
-                    SetText(statTitles[2],upRate>0?"上传 · "+Bytes(upRate)+"/s":"累计上传");
-                    SetText(statTitles[3],downRate>0?"下载 · "+Bytes(downRate)+"/s":"累计下载");
-                    SetText(stats[0],count+" / 3");
-                    SetText(stats[1],state.Connections.ToString());
-                    SetText(stats[2],Bytes(state.Up));
-                    SetText(stats[3],Bytes(state.Down));
-                    if(cfg.UseSmart)SetText(savings,"直连 "+state.DirectCount+" 次    ·    回退 "+state.FallbackCount+" 次    ·    缓存 "+state.Cached+" 项    ·    直连流量 "+Bytes(state.DirectBytes));
-                    SetText(footer,cfg.Mode==4 && (listeners==null || !listeners[cfg.Preferred] || state.Delay[cfg.Preferred]==0)?
+                    if(baseline) {
+                        Board.Reset();
+                        upRate=downRate=0;
+                    }
+                    Board.Sample(count,state.Connections,baseline?-1:upRate,baseline?-1:downRate,
+                        baseline?"—":Bytes(upRate)+"/s",baseline?"—":Bytes(downRate)+"/s",
+                        "累计 "+Bytes(state.Up),"累计 "+Bytes(state.Down));
+                    if(cfg.UseSmart)Board.Write("Savings","直连 "+state.DirectCount+" 次   ·   回退 "+state.FallbackCount+" 次   ·   缓存 "+state.Cached+" 项   ·   "+Bytes(state.DirectBytes));
+                    Board.Footer(cfg.Mode==4 && (listeners==null || !listeners[cfg.Preferred] || state.Delay[cfg.Preferred]==0)?
                         "已锁定 "+Settings.Labels[cfg.Preferred]+"（"+cfg.Ports[cfg.Preferred]+"），当前不可用，手动锁定不会自动切换。":
                         count==0?(cfg.UseSmart?"尚无可用代理，仍可直连。请检查客户端、上游端口和测速地址。":"尚无测速成功的线路。请检查客户端、上游端口和测速地址。"):
+                        state.ServiceNote!=null?state.ServiceNote:
                         state.Up==0 && state.Down==0?"尚未统计到入口流量。可将单个应用的代理设为 127.0.0.1:"+cfg.Port+"，或点击「测试入口」。":
-                        "每 "+cfg.Interval+" 秒测速    ·    "+cfg.TestUrl+"    ·    流量自本次启动起累计");
+                        "每 "+cfg.Interval+" 秒测速    ·    "+new Uri(cfg.TestUrl).Host+"    ·    统计统一入口及托管流量，不含独立转发");
                 }
             } catch(Exception ex) {
-                if(ClosingNow)return;
-                SetText(footer,"读取核心状态失败。"+ex.Message);
+                if(ClosingNow || epoch!=stateEpoch)return;
+                Board.Footer("读取核心状态失败。"+ex.Message);
                 if(++failures>=3) {
                     timer.Stop();
                     try {proxy.Restore();engine.Dispose();proxy.Inspect(cfg.Port,out proxyOwned,out proxyDesc);}catch(Exception err){Warn(err.Message);}
@@ -490,6 +574,7 @@ namespace ProxyHub {
             try {proxy.Restore();}
             catch(Exception ex) {if(e.CloseReason==CloseReason.UserClosing){exiting=false;e.Cancel=true;Warn(ex.Message);return;}}
             timer.Dispose();tray.Visible=false;tray.Dispose();
+            processRelay.Dispose();
             if(engine!=null)engine.Dispose();
             base.OnFormClosing(e);
         }

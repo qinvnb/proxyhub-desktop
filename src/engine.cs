@@ -34,6 +34,8 @@ namespace ProxyHub {
     }
 
     public sealed class State {
+        internal string ServiceNote;
+        internal bool HasTraffic;
         public int[] Delay = {-1,-1,-1};
         public string[] Preferred = new string[3];
         public string Fast;
@@ -46,20 +48,20 @@ namespace ProxyHub {
     sealed class PortBusyException : IOException {
         internal PortBusyException(int port) : base("端口 "+port+" 已被占用或受限。请修改占用它的客户端端口，释放后将自动重试。") {}
     }
-    public sealed class Engine : IDisposable {
+    public sealed partial class Engine : IDisposable {
         public static readonly string Binary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             @"Clash Verge\verge-mihomo.exe");
         readonly string pipe = "proxy-hub-" + Guid.NewGuid().ToString("N");
         readonly ChildJob job = new ChildJob();
         Process child;
+        volatile bool skyEnabled;
+        internal bool SkyEnabled {get{return skyEnabled;}}
+        readonly object reloadGate=new object();
         internal SmartRoute Smart;
         public void ClearCache(){if(Smart!=null)Smart.Clear();}
         public bool Running { get { return child != null && !child.HasExited; } }
         internal static bool PortAvailable(int port) {
-            var test = new TcpListener(IPAddress.Loopback, port);
-            try { test.ExclusiveAddressUse = true; test.Start(); return true; }
-            catch (SocketException) { return false; }
-            finally { test.Stop(); }
+            return FirstRun.CanBind(port);
         }
         public void Start(string folder, Settings settings) {
             settings.Config();
@@ -67,6 +69,7 @@ namespace ProxyHub {
             Directory.CreateDirectory(folder);
             if(!PortAvailable(settings.Port)) throw new PortBusyException(settings.Port);
             Smart=new SmartRoute(settings);
+            ConfigureService(settings);
             string json=settings.Config(Smart.Port);
             var info = new ProcessStartInfo(Binary, "-d \"" + folder + "\" -ext-ctl-pipe \\\\.\\pipe\\" + pipe +
                 " -config " + Convert.ToBase64String(Encoding.UTF8.GetBytes(json))) {
@@ -93,8 +96,10 @@ namespace ProxyHub {
         }
         // HTTP/1.0 with connection close keeps replies bounded and avoids a TCP management listener.
         string RequestRaw(string verb, string path, string body=null,int timeout=2500) {
-            using (var s = new NamedPipeClientStream(".",pipe,PipeDirection.InOut,PipeOptions.Asynchronous)) {
+            using (var s = new NamedPipeClientStream(".",pipe,PipeDirection.InOut,PipeOptions.Asynchronous,
+                System.Security.Principal.TokenImpersonationLevel.Identification)) {
                 s.Connect(timeout);
+                Peer.RequireServer(s.SafePipeHandle,child.Id);
                 using (var timer = new Timer(_ => s.Dispose(),null,timeout,Timeout.Infinite)) {
                     byte[] data = Encoding.UTF8.GetBytes(body ?? "");
                     byte[] header = Encoding.ASCII.GetBytes(verb+" "+path+" HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "+data.Length+"\r\n\r\n");
@@ -216,9 +221,37 @@ namespace ProxyHub {
             }
             return false;
         }
-        public void Reload(Settings settings) {
-            Request("PUT","/configs?force=true",Settings.Encode(new {payload=settings.Config(Smart.Port)}),6000);
+        void LoadRoutes(Settings settings,bool sky) {
+            Request("PUT","/configs?force=true",Settings.Encode(new {payload=settings.Config(Smart.Port,sky)}),6000);
+            skyEnabled=sky;
             Smart.Configure(settings);
+            ConfigureService(settings);
+        }
+        public void Reload(Settings settings) {
+            lock(reloadGate)LoadRoutes(settings,skyEnabled);
+        }
+        internal int PrepareSky(Settings settings) {
+            lock(reloadGate) {
+                if(!Running)throw new InvalidOperationException("请等待统一入口就绪。");
+                int pid=child.Id;
+                if(!skyEnabled)LoadRoutes(settings,true);
+                try {
+                    for(int i=0;i<30 && Running;i++) {
+                        if(Peer.OwnsEntry(pid,settings.Port)) {
+                            SocksProbe.Verify(settings.Port,true);
+                            return pid;
+                        }
+                        Thread.Sleep(50);
+                    }
+                    throw new IOException("当前内核未能独占 Skydive 入口，请检查本机端口。");
+                } catch {
+                    if(Running)LoadRoutes(settings,false);
+                    throw;
+                }
+            }
+        }
+        internal void ReleaseSky(Settings settings) {
+            lock(reloadGate)if(skyEnabled && Running)LoadRoutes(settings,false);
         }
         public void Test(Settings settings) {
             Parallel.ForEach(Settings.Names, n => {
@@ -246,9 +279,25 @@ namespace ProxyHub {
                 }
             }
         }
-        public State Read() {
+        public State Read() {return Read(true);}
+        internal State Read(bool includeTraffic) {
             var result = new State();
-            var connTask = Task.Run(() => RequestRaw("GET","/connections"));
+            // The service monitor only fetches connection metadata on a suspected failure.
+            var connTask = includeTraffic ? Task.Run(() => RequestRaw("GET","/connections")) : null;
+            try {
+                ReadRoutes(result);
+            } catch {
+                if(connTask!=null)connTask.ContinueWith(t=>{var ignored=t.Exception;},TaskContinuationOptions.OnlyOnFaulted);
+                throw;
+            }
+            if(connTask!=null) {
+                ReadTraffic(result,connTask.GetAwaiter().GetResult());
+                result.HasTraffic=true;
+            }
+            Smart.Update(result);
+            return result;
+        }
+        void ReadRoutes(State result) {
             var nodes = (Map)Request("GET","/proxies")["proxies"];
             for(int i=0;i<3;i++) {
                 string key=Settings.Names[i];
@@ -258,15 +307,22 @@ namespace ProxyHub {
                 result.Preferred[i]=(string)((Map)nodes["Prefer"+key])["now"];
             }
             result.Fast=(string)((Map)nodes["Fast"])["now"];
-            string connJson = connTask.GetAwaiter().GetResult();
+            if(nodes.ContainsKey(AgRoute.Group)) {
+                lock(reloadGate) {
+                    try {
+                        CheckService((string)((Map)nodes[AgRoute.Group])["now"]);
+                        result.ServiceNote=ServiceNote();
+                    } catch(Exception) {result.ServiceNote="Antigravity 诊断暂不可用，将在下次刷新重试。";}
+                }
+            }
+        }
+        static void ReadTraffic(State result,string connJson) {
             if(!TryParseConnections(connJson, out result.Up, out result.Down, out result.Connections)) {
                 var stats=String.IsNullOrWhiteSpace(connJson) ? new Map() : Settings.Decode<Map>(connJson);
                 result.Up=Convert.ToInt64(stats["uploadTotal"]);
                 result.Down=Convert.ToInt64(stats["downloadTotal"]);
                 result.Connections=stats["connections"]==null?0:((System.Collections.IList)stats["connections"]).Count;
             }
-            Smart.Update(result);
-            return result;
         }
         public void Dispose() {
             if(Smart!=null){Smart.Dispose();Smart=null;}

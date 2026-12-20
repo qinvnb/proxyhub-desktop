@@ -43,7 +43,7 @@ namespace ProxyHub {
             Color fill=BackColor;
             if(hover || pressed) {
                 if(CloseAction) fill=pressed?Color.FromArgb(192,38,52):Color.FromArgb(220,53,69);
-                else fill=amber?(pressed?Color.FromArgb(48,56,74):Color.FromArgb(36,43,58)):
+                else fill=amber?(pressed?ThemePalette.Night["Hover"]:ThemePalette.Night["Soft"]):
                     (pressed?Color.FromArgb(215,224,236):Color.FromArgb(230,236,245));
             }
             if(hover || pressed) {
@@ -78,10 +78,6 @@ namespace ProxyHub {
             get {
                 var p=base.CreateParams;
                 const int SysMenu=0x80000, MinBox=0x20000, DropShadow=0x20000;
-                // Buffer the dashboard and its native child windows as one frame.
-                // Leave the settings editor's native text fields uncomposited.
-                const int WS_EX_COMPOSITED=0x02000000;
-                if(this is Desk)p.ExStyle|=WS_EX_COMPOSITED;
                 p.Style|=SysMenu;
                 if(MinimizeBox)p.Style|=MinBox;
                 p.ClassStyle|=DropShadow;
@@ -91,11 +87,12 @@ namespace ProxyHub {
         protected void InstallCaption(int height) {
             dragHeight=height;
             int right=designSize.Width;
+            int top=(height-32)/2;
             if(MinimizeBox) {
-                var min=Add(new CaptionButton(false),right-94,2,46,32);
+                var min=Add(new CaptionButton(false),right-94,top,46,32);
                 min.Click+=delegate {WindowState=FormWindowState.Minimized;};
             }
-            var close=Add(new CaptionButton(true),right-48,2,46,32);
+            var close=Add(new CaptionButton(true),right-48,top,46,32);
             close.AccessibleName=MinimizeBox?"关闭到托盘":"关闭";
             close.Click+=delegate {Close();};
             foreach(var item in layout) {
@@ -114,6 +111,11 @@ namespace ProxyHub {
             }
         }
         static IntPtr PackPoint(Point pt) {return (IntPtr)((pt.X&65535)|(pt.Y<<16));}
+        protected void MoveFromHeader(bool menu) {
+            var point=Cursor.Position;
+            ReleaseCapture();
+            SendMessage(Handle,menu?NcRightUp:NcLeftDown,(IntPtr)CaptionHit,PackPoint(point));
+        }
         internal bool DragArea(Point p) {
             if(p.Y<0 || p.Y>=Px(dragHeight) || p.X<0 || p.X>=ClientSize.Width)return false;
             foreach(var pair in layout)

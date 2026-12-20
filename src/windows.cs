@@ -2,7 +2,13 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+#if PROXYHUB_TESTS
+using Registry = ProxyHub.TestRegistry;
+using RegistryKey = ProxyHub.TestRegistry.Key;
+using RegistryValueKind = Microsoft.Win32.RegistryValueKind;
+#else
 using Microsoft.Win32;
+#endif
 
 namespace ProxyHub {
     public class Snapshot {

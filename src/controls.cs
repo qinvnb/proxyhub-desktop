@@ -5,8 +5,8 @@ using System.Windows.Forms;
 
 namespace ProxyHub {
     partial class Surface : Form {
-        internal static Color Ink=Color.FromArgb(15,23,42), Muted=Color.FromArgb(86,103,127),
-            Sea=Color.FromArgb(0,116,101), Cloud=Color.FromArgb(243,246,251);
+        internal static readonly Color Ink=ThemePalette.Day["Ink"], Muted=ThemePalette.Day["Muted"],
+            Sea=ThemePalette.Day["Good"], Cloud=ThemePalette.Day["Base"];
         protected Surface(string title,int w,int h) {
             Text=title; BackColor=Cloud;
             Font=new Font("Microsoft YaHei UI",9.5f);
@@ -68,9 +68,9 @@ namespace ProxyHub {
                         var r=Pixels(sheet.Key);
                         if(sheet.Value==Ink) {
                             using(var brush=new SolidBrush(Background(Ink)))g.FillRectangle(brush,r);
-                            g.FillRectangle(line,r.Left,r.Bottom-1,r.Width,1);
+                            g.FillRectangle(line,r.Left,r.Top==0?r.Bottom-1:r.Top,r.Width,1);
                         } else {
-                            ActionButton.Panel(g,r,Px(9),Background(sheet.Value),divider);
+                            ActionButton.Panel(g,r,Px(12),Background(sheet.Value),divider);
                         }
                     }
                     foreach(var sheet in sheets) {
@@ -85,6 +85,7 @@ namespace ProxyHub {
             }
         }
         protected override void OnPaintBackground(PaintEventArgs e) {
+            if(this is Desk){e.Graphics.Clear(BackColor);return;}
             EnsureBackgroundCache();
             var clip=e.ClipRectangle;
             if(clip.Width<=0 || clip.Height<=0) return;
@@ -111,6 +112,7 @@ namespace ProxyHub {
             Controls.Add(box);
         }
         public override string Text { get{return box.Text;} set{box.Text=value;} }
+        internal void SelectText() {box.Focus();box.SelectAll();}
         public bool Multiline { get{return box.Multiline;} set{box.Multiline=value; LayoutInner();} }
         public bool AcceptsReturn { get{return box.AcceptsReturn;} set{box.AcceptsReturn=value;} }
         public bool WordWrap { get{return box.WordWrap;} set{box.WordWrap=value;} }
@@ -166,6 +168,10 @@ namespace ProxyHub {
         }
         public int Minimum { get{return min;} set{min=value; Value=val;} }
         public int Maximum { get{return max;} set{max=value; Value=val;} }
+        internal bool MatchesInput(int candidate) {
+            int n;
+            return int.TryParse(box.Text.Trim(),out n) && n==candidate;
+        }
         public int Value {
             get { CommitText(); return val; }
             set {
@@ -259,8 +265,8 @@ namespace ProxyHub {
             for(int b=1;b<=2;b++) {
                 if(hoverBtn==b || pressBtn==b) {
                     var btnRect=b==1?new Rectangle(sx+1,2,sw-3,midY-2):new Rectangle(sx+1,midY+1,sw-3,Height-midY-3);
-                    Color hi=pressBtn==b?(amber?Color.FromArgb(48,58,78):Color.FromArgb(215,224,236)):
-                        (amber?Color.FromArgb(34,42,58):Color.FromArgb(234,240,248));
+                    Color hi=pressBtn==b?(amber?ThemePalette.Night["Wash"]:Color.FromArgb(215,224,236)):
+                        (amber?ThemePalette.Night["Hover"]:Color.FromArgb(234,240,248));
                     using(var br=new SolidBrush(hi)) g.FillRectangle(br,btnRect);
                 }
             }
@@ -286,49 +292,65 @@ namespace ProxyHub {
         ThemeNumber Number(int n,int x,int y,int min=1,int max=65535) {
             return Add(new ThemeNumber {Minimum=min,Maximum=max,Value=n},x,y,102,30);
         }
-        public Options(Settings source,bool amber=true) : base(Brand.Name+" · 设置",816,612) {
+        internal const int WindowWidth=904;
+        public Options(Settings source,bool amber=true) : base(Brand.Name+" · 设置",WindowWidth,634) {
             StartPosition=FormStartPosition.CenterParent;
             MinimizeBox=false;
             Add(new Wordmark {Font=new Font("Segoe UI",13f,FontStyle.Bold)},26,11,212,36);
-            L("设置  /  端口与规则",258,12,282,34,Ink,11,true);
-            Sheet(0,0,816,58,Ink);
+            Divider(244,15,1,28);
+            L("设置",264,12,282,34,Ink,11,true);
+            Sheet(0,0,WindowWidth,58,Ink);
             InstallCaption(58);
             ContentTop=58;
             Result=source.Copy();
-            Sheet(24,78,364,442,Color.White);
-            Sheet(408,78,384,442,Color.White);
+            Sheet(24,78,364,248,Color.White);
+            Sheet(24,340,364,208,Color.White);
+            Sheet(404,78,476,332,Color.White);
+            Sheet(404,424,476,124,Color.White);
             L("本机端口",42,32,156,32,Ink,12,true);
-            L("统一入口",42,76,106,30,Muted);
+            L("统一入口",42,76,106,30,Ink);
             var port=Number(source.Port,161,76);
+            port.AccessibleName="统一入口端口";
+            L("仅本机",278,76,92,30,Muted,9);
             L("客户端",42,118,106,24,Muted,9);
             L("端口",161,118,90,24,Muted,9);
             L("上游协议",278,118,92,24,Muted,9);
             var ports=new ThemeNumber[3];
             var protocols=new ComboBox[3];
             for(int i=0;i<3;i++) {
-                int y=148+i*40;
+                int y=146+i*38;
                 L(Settings.Labels[i],42,y,109,30,Ink);
                 ports[i]=Number(source.Ports[i],161,y);
                 protocols[i]=Pick(new[]{"http","socks5"},source.Protocols[i]=="http"?0:1,278,y,92,30);
+                ports[i].AccessibleName=Settings.Labels[i]+" 端口";
+                protocols[i].AccessibleName=Settings.Labels[i]+" 上游协议";
             }
-            Divider(42,ContentTop+268,328);
-            L("测速与直连",42,278,245,30,Ink,11,true);
-            L("测速地址",42,318,68,30,Muted);
-            var url=Add(new ThemeInput {Text=source.TestUrl,Font=new Font("Segoe UI",9.5f)},114,318,256,30);
-            L("测速间隔（秒）",42,360,178,30,Muted);
-            var interval=Number(source.Interval,268,360,15,3600);
-            L("直连超时（毫秒）",42,404,192,30,Muted);
-            var timeout=Number(source.DirectTimeout,268,404,500,5000);
-            L("智能分流规则",426,32,174,32,Ink,12,true);
+            L("测速与直连",42,295,245,30,Ink,12,true);
+            L("测速地址",42,338,68,30,Muted);
+            var url=Add(new ThemeInput {Text=source.TestUrl,Font=new Font("Segoe UI",9.5f),AccessibleName="测速地址"},114,338,256,30);
+            L("测速间隔（秒）",42,387,178,30,Muted);
+            var interval=Number(source.Interval,268,387,15,3600);
+            interval.AccessibleName="测速间隔（秒）";
+            L("直连超时（毫秒）",42,436,192,30,Muted);
+            var timeout=Number(source.DirectTimeout,268,436,500,5000);
+            timeout.AccessibleName="直连超时（毫秒）";
+            L("智能分流规则",424,32,232,32,Ink,12,true);
             var rules=Add(new ThemeInput {Multiline=true,AcceptsReturn=true,Text=source.Rules,WordWrap=false,
-                Font=new Font(MonoFontName,9.5f),ScrollBars=ScrollBars.Both},426,76,348,256);
-            B("恢复默认规则",640,31,134,delegate {rules.Text=new Settings().Rules;});
-            L("仅在智能分流模式生效，按从上到下的顺序匹配。\r\n每行填写域名或 @程序.exe，用空格分隔目标。\r\n可用目标为 Phantom、Clash、v2rayN、Fast、\r\nBalance、DIRECT、REJECT。",426,342,348,104,Muted,9);
-            L("直连使用本机 DNS，目标可看到本机出口 IP。",24,490,496,36,Muted,9);
-            CancelButton=B("取消",544,488,104,delegate {Close();},false,Glyph.None,40);
-            B("应用设置",664,488,128,delegate {
+                AccessibleName="智能分流规则",Font=new Font(MonoFontName,9.5f),ScrollBars=ScrollBars.Both},424,76,436,196);
+            B("恢复默认规则",726,31,134,delegate {rules.Text=new Settings().Rules;});
+            L("从上到下匹配。每行填写域名或 @程序.exe，空格后填写目标。\r\n可选 Phantom、Clash、v2rayN、Fast、Balance、DIRECT、\r\nREJECT 或 Antigravity 专用组。",424,278,436,68,Muted,9);
+            var watch=Add(new ThemeCheck {Text="Antigravity 自动选线",Checked=source.WatchAntigravity,
+                Font=new Font("Microsoft YaHei UI",10f,FontStyle.Bold)},424,380,208,34);
+            L("首选",644,381,48,32,Muted,9);
+            var ag=Pick(Settings.Labels,source.AgPreferred,700,381,160,32);
+            ag.AccessibleName="Antigravity 首选线路";
+            L("开启后检测专用组的接口，并在本机检查新增日志中的地区错误。\r\n切换线路后，请重新发送失败的消息。",424,423,436,52,Muted,9);
+            L("直连使用本机 DNS，目标可看到本机出口 IP。",24,515,496,36,Muted,9);
+            CancelButton=B("取消",632,514,104,delegate {Close();},false,Glyph.None,40);
+            B("应用设置",752,514,128,delegate {
                 Result.Port=port.Value;Result.Interval=interval.Value;Result.DirectTimeout=timeout.Value;
                 Result.TestUrl=url.Text.Trim();Result.Rules=rules.Text;
+                Result.WatchAntigravity=watch.Checked;Result.AgPreferred=ag.SelectedIndex;
                 for(int i=0;i<3;i++){Result.Ports[i]=ports[i].Value;Result.Protocols[i]=protocols[i].Text;}
                 try {Result.Config();DialogResult=DialogResult.OK;}
                 catch(Exception ex){Warn(ex.Message);}
