@@ -63,7 +63,7 @@ namespace ProxyHub {
         }
         internal static void Run() {
 #if PROXYHUB_PORTABLE
-            Assert(Program.DataDirectory()==Path.Combine(System.Windows.Forms.Application.StartupPath,"data"),"portable settings directory");
+            Assert(Program.DataDirectory()==Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"data"),"portable settings directory");
 #endif
             ProcessRelay.Validate("Skydive.exe",7890,17890);
             foreach(var name in new[]{"*", "*.exe","foo.exe;bar.exe","foo.exe\n","foo/bar.exe","foo","..",null,

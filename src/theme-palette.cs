@@ -1,13 +1,10 @@
 using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Media;
-using Color=System.Drawing.Color;
 
 namespace ProxyHub {
-    // Shared by the WPF dashboard, WinForms dialogs and notification menu.
     sealed class ThemePalette {
         internal static readonly ThemePalette Day=new ThemePalette(false), Night=new ThemePalette(true);
-        readonly Dictionary<string,Color> colors=new Dictionary<string,Color>();
         readonly Dictionary<string,SolidColorBrush> brushes=new Dictionary<string,SolidColorBrush>();
         readonly bool dark;
         ThemePalette(bool dark) {
@@ -42,13 +39,12 @@ namespace ProxyHub {
             Add("VeeWash",0xFFF0DD,0x362118);
         }
         void Add(string key,int light,int night) {
-            var color=Color.FromArgb(255,Color.FromArgb(dark?night:light));
-            var brush=new SolidColorBrush(System.Windows.Media.Color.FromRgb(color.R,color.G,color.B));
+            int rgb=dark?night:light;
+            var brush=new SolidColorBrush(Color.FromRgb((byte)(rgb>>16),(byte)(rgb>>8),(byte)rgb));
             brush.Freeze();
-            colors.Add(key,color);
             brushes.Add(key,brush);
         }
-        internal Color this[string key] {get{return colors[key];}}
+        internal Color this[string key] {get{return brushes[key].Color;}}
         internal ResourceDictionary Resources() {
             var result=new ResourceDictionary();
             foreach(var pair in brushes)result.Add(pair.Key,pair.Value);

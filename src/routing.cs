@@ -91,7 +91,7 @@ namespace ProxyHub {
         }
 
         internal const string SkyAddress="127.0.0.2", SkyInbound="ProxyHubSkydive";
-        public string Config(int adapterPort=0,bool sky=false) {
+        public string Config(int adapterPort=0,bool sky=false,string adapterKey=null) {
             if(DirectTimeout<500 || DirectTimeout>5000) throw new Exception("直连超时请设在 500–5000 毫秒之间。");
             if (Mode < 0 || Mode >= Modes.Length || Preferred < 0 || Preferred >= Names.Length ||
                 AgPreferred < 0 || AgPreferred >= Names.Length ||
@@ -108,11 +108,16 @@ namespace ProxyHub {
 
             if(sky && (all.Any(p=>p==34010 || p==34011) || Protocols.Any(p=>p!="socks5")))
                 throw new InvalidOperationException("Skydive 托管需要三条 SOCKS5 线路，入口和上游应避开 34010、34011。");
-            var proxies = Names.Select((n,i) => new { name=n, type=Protocols[i], server="127.0.0.1", port=Ports[i], udp=sky }).ToList();
-            bool smart=UseSmart && adapterPort>0;
-            if(smart) {
+            var proxies = Names.Select((n,i) => (object)new { name=n, type=Protocols[i], server="127.0.0.1", port=Ports[i], udp=sky }).ToList();
+            bool adaptive=adapterPort>0 && !String.IsNullOrEmpty(adapterKey);
+            bool smart=UseSmart && adaptive;
+            if(adaptive) {
                 if(all.Contains(adapterPort))throw new Exception("内部端口冲突，请重新启动。");
-                proxies.Add(new { name="AutoDirect",type="socks5",server="127.0.0.1",port=adapterPort,udp=false });
+                Action<string,string> adapter=(name,user)=>proxies.Add(new {name=name,type="socks5",
+                    server="127.0.0.1",port=adapterPort,udp=false,username=user,password=adapterKey});
+                if(smart)adapter("AutoDirect","auto");
+                adapter("FailoverFast","fast");
+                for(int i=0;i<Names.Length;i++)adapter("Failover"+Names[i],"p"+i);
             }
             var groups = new List<object>();
             groups.Add(new {name="Fast", type="url-test", proxies=Names, url=TestUrl, interval=Interval,
@@ -130,6 +135,8 @@ namespace ProxyHub {
                 "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
                 "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
             };
+            // The managed relay supports UDP. Only the ordinary TCP entry needs QUIC fallback.
+            if(!sky)rules.Add("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
             int row = 0;
             foreach (string line in (Rules ?? "").Split('\n')) {
                 row++;
@@ -146,10 +153,15 @@ namespace ProxyHub {
                 if(Mode==0) {
                     // The OS sees the relay process. Preserve the original rule order
                     // using a named inbound on the same port, never the helper's name.
+                    string match=proc?"PROCESS-NAME,"+key.Substring(1):
+                        (dest==AgRoute.Group?"DOMAIN,":"DOMAIN-SUFFIX,")+key;
                     if(sky && String.Equals(key,"@Skydive.exe",StringComparison.OrdinalIgnoreCase))
                         rules.Add("IN-NAME,"+SkyInbound+","+dest);
-                    rules.Add((proc ? "PROCESS-NAME," + key.Substring(1) :
-                        (dest==AgRoute.Group?"DOMAIN,":"DOMAIN-SUFFIX,") + key) + "," + dest);
+                    if(adaptive && (Names.Contains(fields[1]) || dest=="Fast")) {
+                        if(sky)rules.Add("AND,((NETWORK,UDP),("+match+")),"+dest);
+                        dest="Failover"+fields[1];
+                    }
+                    rules.Add(match+","+dest);
                 }
             }
             if(rules.Any(r=>r.EndsWith(","+AgRoute.Group,StringComparison.Ordinal)))
@@ -157,10 +169,14 @@ namespace ProxyHub {
             // The direct-first adapter only speaks TCP. Unknown relay destinations
             // use a proxy group even when they arrive as an IP address.
             if(sky)rules.Add("IN-NAME,"+SkyInbound+","+DefaultRoute());
-            rules.Add("MATCH," + (smart?"AutoDirect":DefaultRoute()));
+            string fallback=DefaultRoute();
+            if(adaptive && Mode==2)fallback="Failover"+Names[Preferred];
+            if(adaptive && (Mode==0 || Mode==1))fallback="FailoverFast";
+            if(sky)rules.Add("NETWORK,UDP,"+DefaultRoute());
+            rules.Add("MATCH," + (smart?"AutoDirect":fallback));
             var config = new Dictionary<string,object> {
                 {"mixed-port", Port}, {"allow-lan", false}, {"bind-address","127.0.0.1"},
-                {"mode","rule"}, {"log-level","silent"}, {"find-process-mode","strict"},
+                {"mode","rule"}, {"log-level","silent"}, {"find-process-mode",rules.Any(r=>r.Contains("PROCESS-NAME,"))?"strict":"off"},
                 {"profile", new Dictionary<string,bool>{{"store-selected",false}}},
                 {"proxies",proxies}, {"proxy-groups",groups}, {"rules",rules}
             };

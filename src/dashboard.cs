@@ -2,16 +2,12 @@ using System;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Forms.Integration;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Shapes;
-using Forms=System.Windows.Forms;
 
 namespace ProxyHub {
-    // One WPF visual tree owns the whole dashboard, including its background.
-    // Only the WinForms shell handles the tray, native window lifecycle and dialogs.
-    sealed class Dashboard : ElementHost {
+    sealed class Dashboard {
         internal const int DesignWidth=1032,DesignHeight=696;
         internal readonly Grid Root;
         internal readonly Button[] Modes=new Button[5],Locks=new Button[3],Launch=new Button[3];
@@ -34,7 +30,6 @@ namespace ProxyHub {
             return button;
         }
         internal Dashboard() {
-            Dock=Forms.DockStyle.Fill;
             using(var stream=typeof(Dashboard).Assembly.GetManifestResourceStream("dashboard.xaml"))
                 Root=(Grid)XamlReader.Load(stream);
             Part<Border>("Plot").Child=chart;
@@ -51,17 +46,8 @@ namespace ProxyHub {
             }
             Bind("Preferred",PreferredMenu);
             Reset();
-            Palette(true);
-            Child=Root;
         }
         internal void Palette(bool dark) {
-            var colors=dark?ThemePalette.Night:ThemePalette.Day;
-            var theme=colors.Resources();
-            // Swap the resource set once on the UI thread. No per-control
-            // redraws or native style changes occur while a theme is in flight.
-            var dictionaries=Root.Resources.MergedDictionaries;
-            if(dictionaries.Count==0)dictionaries.Add(theme);else dictionaries[0]=theme;
-            BackColor=colors["Base"];
             TextPart("ThemeIcon").Text=dark?"\uE706":"\uE708";
             Describe(ActionPart("Theme"),dark?"切换到浅色主题":"切换到深色主题");
             chart.SetColors((Brush)Root.FindResource("Accent"),(Brush)Root.FindResource("UploadLine"),(Brush)Root.FindResource("Edge"));
@@ -139,7 +125,7 @@ namespace ProxyHub {
         }
         void PreferredMenu() {
             var menu=new ContextMenu{PlacementTarget=ActionPart("Preferred"),Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom};
-            menu.Resources.MergedDictionaries.Add(Root.Resources.MergedDictionaries[0]);
+            menu.Resources.MergedDictionaries.Add(Window.GetWindow(Root).Resources.MergedDictionaries[0]);
             menu.Template=(ControlTemplate)Root.FindResource("ChoiceMenu");
             menu.MinWidth=156;
             for(int i=0;i<3;i++) {
@@ -152,17 +138,22 @@ namespace ProxyHub {
         }
         internal void Reset() {
             chart.Reset();Write("Available","等待测速");Write("Connections","连接数 —");
-            SetRate("Download","—","");SetRate("Upload","—","");
+            SetRate("Download","—");SetRate("Upload","—");
+            Write("DownloadTotal","");Write("UploadTotal","");
         }
-        void SetRate(string slot,string text,string total) {
+        void SetRate(string slot,string text) {
             int split=text.IndexOf(' ');
             Write(slot,split<0?text:text.Substring(0,split));
             Write(slot+"Unit",split<0?"":text.Substring(split+1));
-            Write(slot+"Total",total);
         }
         internal void Sample(int healthy,int connections,long up,long down,string sent,string received,string totalUp,string totalDown) {
             Write("Available",healthy+" / 3 可用");Write("Connections",connections+" 个连接");
-            SetRate("Download",received,totalDown);SetRate("Upload",sent,totalUp);
+            Write("DownloadTotal",totalDown);Write("UploadTotal",totalUp);
+            if(sent!=null)Rates(up,down,sent,received);
+        }
+        internal void Rates(long up,long down,string sent,string received) {
+            SetRate("Download",received);
+            SetRate("Upload",sent);
             if(up>=0 && down>=0)chart.Push(up,down);
         }
     }

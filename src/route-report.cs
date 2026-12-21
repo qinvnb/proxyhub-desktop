@@ -120,11 +120,13 @@ namespace ProxyHub {
             string key=chain.FirstOrDefault()??"";
             int index=Array.IndexOf(Settings.Names,key);
             string dest=index<0?key:Settings.Labels[index]+"  "+cfg.Ports[index];
-            if(key=="AutoDirect") {
+            if(key=="AutoDirect" || key.StartsWith("Failover",StringComparison.Ordinal)) {
                 int port;
-                dest="直连优先 · 待确认";
-                if(exits.TryGetValue(host+":"+Field(md,"destinationPort"),out port))
-                    dest=port<0?"多个出口":port==0?"直接连接":"回退到 "+port;
+                dest=key=="AutoDirect"?"直连优先 · 待确认":"自动换线 · 待确认";
+                if(exits.TryGetValue(host.TrimEnd('.')+":"+Field(md,"destinationPort"),out port)) {
+                    index=Array.IndexOf(cfg.Ports,port);
+                    dest=port<0?"多个出口":port==0?"直接连接":index<0?"上游 "+port:Settings.Labels[index]+"  "+port;
+                }
             }
             string rule=Field(connection,"rule"),payload=Field(connection,"rulePayload");
             if(rule=="Match")rule=key=="AutoDirect"?"未匹配 · 直连优先":"默认规则";

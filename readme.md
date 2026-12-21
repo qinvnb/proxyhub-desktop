@@ -6,7 +6,7 @@ ProxyHub 是个 Windows 托盘程序，让多个代理客户端共用一个本�
 
 | 深色 | 浅色 |
 | --- | --- |
-| [![黑橙主题](docs/dark.png)](docs/dark.png) | [![白紫主题](docs/light.png)](docs/light.png) |
+| [![深色主题](docs/dark.png)](docs/dark.png) | [![浅色主题](docs/light.png)](docs/light.png) |
 
 ## 快速开始
 

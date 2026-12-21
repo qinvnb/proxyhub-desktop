@@ -42,7 +42,8 @@ namespace ProxyHub {
         public long Up,Down;
         public int Connections;
         public long DirectBytes,DirectCount,FallbackCount,CacheHits,Probes;
-        public int Cached;
+        public int Cached,TrippedCount;
+        public long FailoverCount;
     }
 
     sealed class PortBusyException : IOException {
@@ -70,7 +71,7 @@ namespace ProxyHub {
             if(!PortAvailable(settings.Port)) throw new PortBusyException(settings.Port);
             Smart=new SmartRoute(settings);
             ConfigureService(settings);
-            string json=settings.Config(Smart.Port);
+            string json=settings.Config(Smart.Port,false,Smart.AuthToken);
             var info = new ProcessStartInfo(Binary, "-d \"" + folder + "\" -ext-ctl-pipe \\\\.\\pipe\\" + pipe +
                 " -config " + Convert.ToBase64String(Encoding.UTF8.GetBytes(json))) {
                 UseShellExecute=false, CreateNoWindow=true, WorkingDirectory=folder
@@ -107,11 +108,25 @@ namespace ProxyHub {
                     if(data.Length>0) s.Write(data,0,data.Length);
                     using (var reader = new StreamReader(s,Encoding.UTF8,false,8192)) {
                         string status = reader.ReadLine();
-                        if (status==null || status.Length<12 || !status.StartsWith("HTTP/1.") || status[9]!='2')
-                            throw new IOException("Mihomo 未接受请求 " + path.Split('?')[0]);
+                        if(status==null || status.Length<12 || !status.StartsWith("HTTP/1."))
+                            throw new IOException("Mihomo 控制管道未返回有效响应。");
                         string line;
                         while ((line=reader.ReadLine())!=null && line.Length>0) {}
-                        return reader.ReadToEnd();
+                        string response=reader.ReadToEnd();
+                        if(status[9]!='2') {
+                            string note="";
+                            if(path.StartsWith("/configs")) {
+                                // Never echo a core error containing the submitted configuration.
+                                string lower=response.ToLowerInvariant();
+                                if(lower.Contains("already in use") || lower.Contains("bind:"))note="，请检查端口占用";
+                                else if(lower.Contains("not found"))note="，请检查规则的目标线路";
+                                else if(lower.Contains("rule"))note="，请检查分流规则";
+                                else if(lower.Contains("proxy"))note="，请检查上游配置";
+                                else if(lower.Contains("timeout"))note="，应用配置超时";
+                            }
+                            throw new IOException("Mihomo 未接受请求 "+path.Split('?')[0]+" (HTTP "+status.Substring(9,3)+")"+note);
+                        }
+                        return response;
                     }
                 }
             }
@@ -222,7 +237,7 @@ namespace ProxyHub {
             return false;
         }
         void LoadRoutes(Settings settings,bool sky) {
-            Request("PUT","/configs?force=true",Settings.Encode(new {payload=settings.Config(Smart.Port,sky)}),6000);
+            Request("PUT","/configs?force=true",Settings.Encode(new {payload=settings.Config(Smart.Port,sky,Smart.AuthToken)}),6000);
             skyEnabled=sky;
             Smart.Configure(settings);
             ConfigureService(settings);
@@ -254,9 +269,17 @@ namespace ProxyHub {
             lock(reloadGate)if(skyEnabled && Running)LoadRoutes(settings,false);
         }
         public void Test(Settings settings) {
-            Parallel.ForEach(Settings.Names, n => {
-                try { Request("GET","/proxies/"+n+"/delay?timeout=5000&url="+Uri.EscapeDataString(settings.TestUrl),null,7000); }
-                catch(IOException) {} // A failed upstream test also creates a zero-delay sample.
+            Parallel.For(0, Settings.Names.Length, i => {
+                int delay = 0;
+                try {
+                    string raw = RequestRaw("GET","/proxies/"+Settings.Names[i]+"/delay?timeout=5000&url="+Uri.EscapeDataString(settings.TestUrl),null,7000);
+                    object val;
+                    if (!String.IsNullOrWhiteSpace(raw) && Settings.Decode<Map>(raw).TryGetValue("delay", out val))
+                        delay = Convert.ToInt32(val);
+                } catch(IOException) {
+                    delay = 0; // A failed upstream test also creates a zero-delay sample.
+                }
+                if (Smart != null) Smart.ReportHealth(i, delay);
             });
         }
         // Go through the same HTTP proxy endpoint as a user application.
@@ -278,6 +301,35 @@ namespace ProxyHub {
                     throw;
                 }
             }
+        }
+        // HTTP/1.0 avoids chunk framing on the newline-delimited traffic stream.
+        internal IDisposable WatchTraffic(Action<long,long> sample) {
+            int pid=child.Id;
+            var channel=new NamedPipeClientStream(".",pipe,PipeDirection.InOut,PipeOptions.Asynchronous,
+                System.Security.Principal.TokenImpersonationLevel.Identification);
+            Task.Run(delegate {
+                try {
+                    using(channel) {
+                        channel.Connect(2000);
+                        Peer.RequireServer(channel.SafePipeHandle,pid);
+                        var request=Encoding.ASCII.GetBytes("GET /traffic HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                        channel.Write(request,0,request.Length);
+                        using(var reader=new StreamReader(channel)) {
+                            string line=reader.ReadLine();
+                            if(line==null || !line.StartsWith("HTTP/1.") || !line.Contains(" 200 "))return;
+                            while(!String.IsNullOrEmpty(reader.ReadLine())) {}
+                            while((line=reader.ReadLine())!=null) {
+                                if(!line.StartsWith("{"))continue;
+                                var rates=Settings.Decode<Dictionary<string,long>>(line);
+                                long up,down;
+                                if(rates.TryGetValue("up",out up) && rates.TryGetValue("down",out down))
+                                    sample(up,down);
+                            }
+                        }
+                    }
+                } catch(Exception) { /* On disconnect the dashboard uses its periodic counters. */ }
+            });
+            return channel;
         }
         public State Read() {return Read(true);}
         internal State Read(bool includeTraffic) {

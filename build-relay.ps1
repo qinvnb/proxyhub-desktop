@@ -1,12 +1,19 @@
 # Optional x64 native component. Never runs upstream installers, scripts, or the driver.
 param(
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
+    [string]$ZigPath,
     [string]$PackageDirectory = (Join-Path $PSScriptRoot 'dist\packages')
 )
 $ErrorActionPreference = 'Stop'
-$vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
-$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if (!$vs) { throw 'Install Visual Studio Build Tools with C++ x64 and a Windows SDK.' }
+if ($ZigPath) {
+    $ZigPath = (Resolve-Path -LiteralPath $ZigPath).Path
+} else {
+    $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if (!$vs) { throw 'Install Visual Studio Build Tools with C++ x64 and a Windows SDK, or specify -ZigPath.' }
+}
 $null = New-Item -ItemType Directory -Path $PackageDirectory -Force
 $PackageDirectory = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $out = (New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'relay') -Force).FullName
@@ -43,12 +50,22 @@ try {
     [IO.File]::WriteAllText($rules,[IO.File]::ReadAllText($rules).Replace('flush_dns_resolver_cache();','(void)0;'),[Text.UTF8Encoding]::new($false))
 
     # Use the local compiler environment without executing build scripts from the archives.
-    $dev = Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1'
-    & $dev -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+    if ($ZigPath) {
+        # The MinGW headers define __forceinline with external linkage.
+        $header = Join-Path $src 'pb_internal.h'
+        [IO.File]::WriteAllText($header,[IO.File]::ReadAllText($header).Replace('static __forceinline','static inline'),[Text.UTF8Encoding]::new($false))
+    } else {
+        $dev = Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1'
+        & $dev -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+    }
     Push-Location $src
     try {
         $units = @('ProxyBridge.c','pb_util.c','pb_process.c','pb_rules.c','pb_proxy.c','pb_dns.c','pb_socks5.c','pb_http.c','pb_conntrack.c','pb_relay.c','pb_udp.c','pb_sockmap.c')
-        & cl.exe /nologo /LD /O2 /MT /utf-8 /guard:cf /DPROXYBRIDGE_EXPORTS /D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DNDEBUG "/I$wd\include" @units /link /DYNAMICBASE /NXCOMPAT /guard:cf "/LIBPATH:$wd\x64" WinDivert.lib ws2_32.lib iphlpapi.lib advapi32.lib "/OUT:ProxyHubCore.dll"
+        if ($ZigPath) {
+            & $ZigPath cc -target x86_64-windows-gnu -shared -O2 -fms-extensions -DPROXYBRIDGE_EXPORTS -D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS -DNDEBUG "-I$wd\include" @units "$wd\x64\WinDivert.lib" -lws2_32 -liphlpapi -ladvapi32 -o ProxyHubCore.dll
+        } else {
+            & cl.exe /nologo /LD /O2 /MT /utf-8 /guard:cf /DPROXYBRIDGE_EXPORTS /D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DNDEBUG "/I$wd\include" @units /link /DYNAMICBASE /NXCOMPAT /guard:cf "/LIBPATH:$wd\x64" WinDivert.lib ws2_32.lib iphlpapi.lib advapi32.lib "/OUT:ProxyHubCore.dll"
+        }
         if ($LASTEXITCODE -ne 0) { throw 'Native relay compilation failed.' }
         Copy-Item -LiteralPath 'ProxyHubCore.dll',"$wd\x64\WinDivert.dll","$wd\x64\WinDivert64.sys" -Destination $out -Force
         Copy-Item -LiteralPath "$pb\LICENSE" -Destination "$out\LICENSE-ProxyBridge.txt" -Force
