@@ -10,11 +10,9 @@ namespace ProxyHub {
     // Read only newly completed diagnostic lines. Never keep the original text.
     sealed class AgLog {
         internal enum Event { None, Generation, Region, License }
-        readonly string path;
-        long offset;
-        DateTime created;
-        internal bool Available {get;private set;}
-        internal AgLog(string file) {path=file;Read(DateTime.Now,true);}
+        readonly DiagnosticTail tail;
+        internal bool Available {get{return tail.Available;}}
+        internal AgLog(string file) {tail=new DiagnosticTail(file);}
         static readonly Regex Header=new Regex(@"^(?:ERROR: logging before google\.Init: )?[IWE](\d{4} \d\d:\d\d:\d\d)\.\d+ +\d+ ([a-z_]+\.go):\d+\] ",RegexOptions.CultureInvariant);
         internal static Event Classify(string line,DateTime since) {
             Match match=Header.Match(line);
@@ -33,15 +31,31 @@ namespace ProxyHub {
                 line.Contains("location is not eligible"))return Event.License;
             return Event.None;
         }
-        internal Event Read(DateTime since,bool initial=false) {
+        internal Event Read(DateTime since) {
+            Event result=Event.None;
+            tail.Read(line=>{
+                var value=Classify(line,since);
+                if(value!=Event.None && result!=Event.Region)result=value;
+            });
+            return result;
+        }
+    }
+
+    sealed class DiagnosticTail {
+        readonly string path;
+        long offset;
+        DateTime created;
+        internal bool Available {get;private set;}
+        internal DiagnosticTail(string file) {path=file;Read(null);}
+        internal void Read(Action<string> observe) {
             Available=false;
             try {
-                if(!File.Exists(path)) {offset=0;return Event.None;}
+                if(!File.Exists(path)) {offset=0;return;}
                 var info=new FileInfo(path);
                 if(created!=info.CreationTimeUtc || info.Length<offset)offset=0;
                 created=info.CreationTimeUtc;
-                if(initial)offset=info.Length;
-                if(info.Length==offset) {Available=true;return Event.None;}
+                if(observe==null)offset=info.Length;
+                if(info.Length==offset) {Available=true;return;}
                 using(var input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
                     long limit=input.Length;
                     long start=Math.Max(offset,limit-65536);
@@ -49,21 +63,14 @@ namespace ProxyHub {
                     input.Position=start;
                     byte[] buf=new byte[(int)(limit-start)];
                     int count=input.Read(buf,0,buf.Length);
-                    if(count==0)return Event.None;
+                    if(count==0)return;
                     int last=Array.LastIndexOf(buf,(byte)10,count-1,count);
                     Available=true;
-                    if(last<0){if(count==65536)offset=limit;return Event.None;}
+                    if(last<0){if(count==65536)offset=limit;return;}
                     offset=start+last+1;
-                    Event result=Event.None;
-                    foreach(string line in Encoding.UTF8.GetString(buf,0,last).Split('\n')) {
-                        Event value=Classify(line,since);
-                        if(value==Event.Region)return value;
-                        if(value!=Event.None)result=value;
-                    }
-                    return result;
+                    foreach(string line in Encoding.UTF8.GetString(buf,0,last).Split('\n'))observe(line);
                 }
             } catch(IOException){} catch(UnauthorizedAccessException){}
-            return Event.None;
         }
     }
 

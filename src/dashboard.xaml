@@ -96,6 +96,7 @@
         </Border>
       </StackPanel>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="Health" Style="{StaticResource SoftAction}" Content="服务健康" Margin="0,0,14,0" ToolTip="查看每个服务的线路、检测结果和换线记录"/>
         <Button x:Name="Theme" Style="{StaticResource Tool}"><TextBlock Style="{StaticResource Icon}" x:Name="ThemeIcon" FontSize="18"/></Button>
         <Border Width="1" Height="18" Background="{DynamicResource Edge}" Margin="14,0"/>
         <Button x:Name="Minimize" Style="{StaticResource Tool}" ToolTip="最小化" AutomationProperties.Name="最小化"><TextBlock Style="{StaticResource Icon}" FontSize="13" Text="&#xE921;"/></Button>

@@ -47,7 +47,7 @@ namespace ProxyHub {
         }
     }
 
-    sealed class Desk : Surface {
+    sealed partial class Desk : Surface {
         const int ActivePollMs=3000, IdlePollMs=10000;
         readonly string home,config;
         readonly SystemProxy proxy;
@@ -84,17 +84,37 @@ namespace ProxyHub {
         }
         Settings cfg;
         Engine engine;
-        bool applying,polling,testing,checking,exiting;
-        bool waitingForPort;
-        Settings pending;
-        bool pendingTest,pendingCheck;
+        internal enum Work {Idle,Apply,Refresh,Speed,Entry}
+        internal sealed class WorkQueue {
+            internal Work Current;
+            internal Settings Pending;
+            bool speed,entry;
+            internal bool Testing {get{return speed || Current==Work.Speed;}}
+            internal bool Checking {get{return entry || Current==Work.Entry;}}
+            internal bool Begin(Work work) {
+                if(Current==Work.Idle){Current=work;return true;}
+                if(work==Work.Speed && !Testing)speed=true;
+                if(work==Work.Entry && !Checking)entry=true;
+                return false;
+            }
+            internal void Reset() {Current=Work.Idle;speed=entry=false;}
+            internal Work Take() {
+                if(entry){entry=false;return Work.Entry;}
+                if(speed){speed=false;return Work.Speed;}
+                return Work.Idle;
+            }
+        }
+        readonly WorkQueue jobs=new WorkQueue();
+        bool applying {get{return jobs.Current==Work.Apply;}}
+        bool polling {get{return !applying && jobs.Current!=Work.Idle;}}
+        bool exiting,waitingForPort;
         bool[] listeners;
         int failures,stateEpoch;
         bool proxyOwned;
         string proxyDesc="系统代理未启用";
         long lastUpBytes,lastDownBytes,lastRateTicks,upRate,downRate;
         const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
-        bool InFlight {get{return applying||polling||testing||checking||startingRelay;}}
+        bool InFlight {get{return jobs.Current!=Work.Idle || startingRelay;}}
 
         public Desk(string folder,bool minimized,string testKey=null,bool showProcessProxy=false) : base(Brand.Name,Dashboard.DesignWidth,Dashboard.DesignHeight) {
             ui=TaskScheduler.FromCurrentSynchronizationContext();
@@ -103,6 +123,10 @@ namespace ProxyHub {
             string startupKey=testKey??RunKey;
             proxy.Restore();
             cfg=Settings.Load(config);
+            if(cfg.ServiceModes==null) {
+                cfg.ServiceModes=new int[Services.Names.Length];
+                if(cfg.WatchAntigravity)cfg.ServiceModes[Services.Ag]=Services.Legacy;
+            }
             proxy.Inspect(cfg.Port,out proxyOwned,out proxyDesc);
 
             Board=new Dashboard();
@@ -139,7 +163,7 @@ namespace ProxyHub {
             clear=Board.Bind("Clear",delegate {
                 if(engine!=null)engine.ClearCache();
                 tripped=0;
-                Board.Write("Diagnostic","已清除直连缓存与线路冷却记录。");
+                Board.Write("Diagnostic","已清除直连缓存与网络冷却，保留地区和模型限制。");
             });
             processButton=Board.Bind("Relay",OpenProcessDialog);
             check=Board.Bind("Check",delegate {Poll(false,true);});
@@ -163,12 +187,14 @@ namespace ProxyHub {
                 } catch(Exception ex){Warn(ex.Message);}
             });
             Board.Bind("Report",OpenReport);
+            Board.Bind("Health",OpenHealth);
             Board.Bind("Failover",OpenFailover);
             Board.Footer("正在启动独立核心…");
             tray=new Tray(this,Reveal);
             tray.Item("打开 "+Brand.Name,Reveal);
             themeMenu=tray.Item("",ChangeTheme);
             tray.Item("换线与熔断详情",delegate {Reveal();OpenFailover();});
+            tray.Item("服务健康",delegate {Reveal();OpenHealth();});
             tray.Item("全部测速",TestLines);
             tray.Item("分流诊断",delegate {Reveal();OpenReport();});
             processMenu=tray.Item("进程代理",delegate {Reveal();OpenProcessDialog();});
@@ -189,6 +215,12 @@ namespace ProxyHub {
                 Apply(cfg);
             };
             Sync();
+        }
+        void OpenHealth() {
+            if(ClosingNow || OwnedWindows.Count>0 || applying || startingRelay || engine==null || !engine.Running)return;
+            var page=new HealthDialog(engine.Smart.Book,cfg,Amber);
+            if(ShowPanel(page) && (!cfg.ServiceModes.SequenceEqual(page.Result.ServiceModes) ||
+                cfg.ServiceDiagnostics!=page.Result.ServiceDiagnostics))Apply(page.Result);
         }
         void OpenFailover() {
             if(ClosingNow || OwnedWindows.Count>0 || applying || engine==null || !engine.Running)return;
@@ -359,14 +391,15 @@ namespace ProxyHub {
             toggle.IsEnabled=!applying && (proxyOwned || ready);
             Board.Status(waitingForPort?"等待释放端口 "+view.Port:applying?"正在更新…":ready?"正在运行":"未启动",
                 waitingForPort?"Warning":ready?"Good":"Muted",proxyDesc);
-            test.IsEnabled=!applying && !testing;
-            check.IsEnabled=ready && !applying && !checking;
-            check.Content=checking?"测试中…":"测试入口";
-            Board.Write("SpeedText",testing?"测速中…":waitingForPort?"立即重试":ready?"上游测速":"重新启动");
+            test.IsEnabled=!applying && !jobs.Testing;
+            check.IsEnabled=ready && !applying && !jobs.Checking;
+            check.Content=jobs.Checking?"测试中…":"测试入口";
+            Board.Write("SpeedText",jobs.Testing?"测速中…":waitingForPort?"立即重试":ready?"上游测速":"重新启动");
             if(statusOnly && ready && !waitingForPort)return;
             priority.IsChecked=view.DirectFirst;
             priority.IsEnabled=!applying && view.Mode==0;
-            clear.IsEnabled=!applying && ready && (view.UseSmart || tripped>0);
+            clear.IsEnabled=!applying && ready && (view.UseSmart || tripped>0 || HasServices(view));
+            Board.ActionPart("Health").IsEnabled=ready && !applying && !startingRelay;
             Board.ActionPart("Failover").IsEnabled=ready && !applying;
             if(!view.UseSmart)Board.Write("Savings",view.Mode==0?"直连优先已关闭":"切换到智能分流后可启用直连优先。");
             options.IsEnabled=!applying && !startingRelay;
@@ -393,6 +426,7 @@ namespace ProxyHub {
                 Board.Locks[i].Tag=view.Mode==4 && view.Preferred==i?"active":null;
             }
         }
+        static bool HasServices(Settings settings) {return Enumerable.Range(0,Services.Names.Length).Any(settings.Managed);}
         void Apply(Settings next) {
             if(exiting)return;
             if(startingRelay)return;
@@ -401,8 +435,7 @@ namespace ProxyHub {
                 Warn("该端口正用于进程代理，请选择其他入口端口。");
                 return;
             }
-            if(applying || polling){pending=next;return;}
-            applying=true;
+            if(!jobs.Begin(Work.Apply)){jobs.Pending=next;return;}
             stateEpoch++;
             bool samePort=engine!=null && engine.Running && next.Port==cfg.Port;
             if(!samePort)StopTraffic();
@@ -414,7 +447,7 @@ namespace ProxyHub {
             Task.Run(delegate {
                 if(next.Port!=cfg.Port && proxy.Owns())throw new Exception("请先还原系统代理，再更换入口端口。");
                 if(engine==null || !engine.Running || next.Port!=cfg.Port) {
-                    var fresh=new Engine();
+                    var fresh=new Engine {ServiceDirectory=home};
                     try {fresh.Start(Path.Combine(home,"core-"+next.Port),next);}
                     catch {fresh.Dispose();throw;}
                     if(engine!=null)engine.Dispose();
@@ -452,7 +485,7 @@ namespace ProxyHub {
                     Board.Write("Diagnostic",ex.Message);
                 else {Reveal();Warn(ex.Message);}
             }
-            finally {FinishApply();SyncTraffic();}
+            finally {FinishWork(false);SyncTraffic();}
             if(ok && !ClosingNow) {
                 timer.Start();
                 if(!applying && !polling) {
@@ -470,22 +503,16 @@ namespace ProxyHub {
         }
         void Poll(bool manual,bool throughEntry=false) {
             if(exiting)return;
-            if(applying || polling) {
-                if(manual) testing=true;
-                if(throughEntry) checking=true;
-                pendingTest|=manual;
-                pendingCheck|=throughEntry;
-                if(manual || throughEntry) Sync();
+            if(!jobs.Begin(manual?Work.Speed:throughEntry?Work.Entry:Work.Refresh)) {
+                if(manual || throughEntry)Sync();
                 return;
             }
             if(engine==null || !engine.Running) {
+                jobs.Reset();
                 timer.Stop();
                 try {proxy.Restore();proxy.Inspect(cfg.Port,out proxyOwned,out proxyDesc);}catch(Exception ex){Warn(ex.Message);}
                 Sync();Board.Footer("核心已停止，请检查端口后重新启动。");Reveal();return;
             }
-            polling=true;
-            if(manual) testing=true;
-            if(throughEntry) checking=true;
             int epoch=stateEpoch;
             if(manual){Sync();Board.Footer("正在通过三个上游测速…");}
             if(throughEntry){Sync();Board.ColorText("Diagnostic","Muted");Board.Write("Diagnostic","正在通过 127.0.0.1:"+cfg.Port+" 测试实际转发…");}
@@ -565,7 +592,7 @@ namespace ProxyHub {
                         live?null:baseline?"—":Bytes(upRate)+"/s",live?null:baseline?"—":Bytes(downRate)+"/s",
                         "累计 "+Bytes(state.Up),"累计 "+Bytes(state.Down));
                     tripped=state.TrippedCount;
-                    clear.IsEnabled=!applying && (cfg.UseSmart || tripped>0);
+                    clear.IsEnabled=!applying && (cfg.UseSmart || tripped>0 || HasServices(cfg));
                     Board.ActionPart("Failover").Content="换线 "+state.FailoverCount+" · 熔断 "+tripped;
                     if(cfg.UseSmart)Board.Write("Savings","直连 "+state.DirectCount+" 次   ·   回退 "+state.FallbackCount+" 次   ·   缓存 "+state.Cached+" 项   ·   "+Bytes(state.DirectBytes));
                     Board.Footer(cfg.Mode==4 && (listeners==null || !listeners[cfg.Preferred] || state.Delay[cfg.Preferred]==0)?
@@ -584,39 +611,20 @@ namespace ProxyHub {
                     try {proxy.Restore();engine.Dispose();proxy.Inspect(cfg.Port,out proxyOwned,out proxyDesc);}catch(Exception err){Warn(err.Message);}
                     Reveal();
                 }
-            } finally {FinishPollFlags(manual,throughEntry);}
+            } finally {FinishWork(!manual && !throughEntry);}
         }
-        void FinishApply() {
-            applying=false;
+        void FinishWork(bool statusOnly) {
+            jobs.Current=Work.Idle;
             if(IsClosed)return;
-            if(exiting && !InFlight){Close();return;}
-            if(pending!=null) {
-                var next=pending;pending=null;
+            if(exiting){if(!InFlight)Close();return;}
+            if(jobs.Pending!=null) {
+                var next=jobs.Pending;jobs.Pending=null;
                 Apply(next);
-                return;
+                if(applying)return;
             }
-            Sync(false);
-            if(pendingCheck && !polling) {pendingCheck=false;Poll(false,true);}
-            else if(pendingTest && !polling) {pendingTest=false;Poll(true);}
-        }
-        void FinishPollFlags(bool manual,bool throughEntry) {
-            polling=false;
-            if(manual) testing=false;
-            if(throughEntry) checking=false;
-            if(IsClosed)return;
-            if(exiting) {
-                pendingTest=false; pendingCheck=false; testing=false; checking=false;
-                if(!applying) Close();
-                return;
-            }
-            if(pending!=null && !applying) {
-                var next=pending;pending=null;
-                Apply(next);
-                return;
-            }
-            Sync(!manual && !throughEntry);
-            if(pendingCheck) {pendingCheck=false;Poll(false,true);}
-            else if(pendingTest) {pendingTest=false;Poll(true);}
+            Sync(statusOnly);
+            var work=jobs.Take();
+            if(work!=Work.Idle)Poll(work==Work.Speed,work==Work.Entry);
         }
         bool endingSession;
         internal void EndSession() {endingSession=exiting=true;Close();}
@@ -626,7 +634,14 @@ namespace ProxyHub {
             if(InFlight && !endingSession){e.Cancel=true;return;}
             try {proxy.Restore();}
             catch(Exception ex) {
-                if(!endingSession){exiting=false;e.Cancel=true;Warn(ex.Message);return;}
+                if(!endingSession) {
+                    exiting=false;e.Cancel=true;
+                    // Discard queued tests, but apply any settings saved before the exit attempt.
+                    jobs.Reset();
+                    FinishWork(false);
+                    Warn(ex.Message);
+                    return;
+                }
             }
             timer.Stop();
             StopTraffic();

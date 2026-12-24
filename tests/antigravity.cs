@@ -63,11 +63,24 @@ namespace ProxyHub {
             Assert(log.Read(since)==AgLog.Event.License,"log rotation");
             File.Delete(file);
             var item=new Map {{"metadata",new Map{{"host",AgRoute.Daily},{"destinationPort","443"}}},{"chains",new[]{"Clash",AgRoute.Group}},{"rule","Domain"}};
-            var route=Engine.Describe(item,cfg,new Dictionary<string,int>(),@"C:\Apps\Antigravity\bin\language_server.exe");
+            var route=Engine.Describe(item,cfg,new Dictionary<string,HashSet<int>>(),@"C:\Apps\Antigravity\bin\language_server.exe");
             Assert(route.Managed && route.IsAg && route.Index==1 && route.Exit.Contains("7892"),"report actual exit");
-            Assert(!Engine.Describe(item,cfg,new Dictionary<string,int>(),@"C:\Other\language_server.exe").IsAg,"ignore unrelated processes");
+            Assert(!Engine.Describe(item,cfg,new Dictionary<string,HashSet<int>>(),@"C:\Other\language_server.exe").IsAg,"ignore unrelated processes");
             item["chains"]=new[]{"AutoDirect"};
-            Assert(Engine.Describe(item,cfg,new Dictionary<string,int>{{AgRoute.Daily+":443",7891}},null).Exit.Contains("7891"),"report AutoDirect fallback");
+            Assert(Engine.Describe(item,cfg,new Dictionary<string,HashSet<int>>{{"AutoDirect|"+AgRoute.Daily+":443",new HashSet<int>{7891}}},null).Exit.Contains("7891"),"report AutoDirect fallback");
+            var exits=new Dictionary<string,HashSet<int>> {
+                {"AutoDirect|"+AgRoute.Daily+":443",new HashSet<int>{7891}},
+                {"Service1|"+AgRoute.Daily+":443",new HashSet<int>{7892}}
+            };
+            var sample=new Engine.ExitSample(new Dictionary<Guid,Tuple<string,int>>(),null,cfg,1);
+            item["id"]=Guid.NewGuid().ToString("D");item["chains"]=new[]{"Service1"};
+            Assert(Engine.Describe(item,cfg,exits,null,sample).Index==1,"isolate adapter scopes for same host");
+            var mixed=new Engine.ExitSample(sample.Known,null,cfg,2);
+            exits["Service1|"+AgRoute.Daily+":443"].Add(7891);
+            Assert(Engine.Describe(item,cfg,exits,null,mixed).Index==1,"stable core connection ID keeps known exit");
+            item["id"]=Guid.NewGuid().ToString("D");
+            var unknown=Engine.Describe(item,cfg,exits,null,mixed);
+            Assert(unknown.Index<0 && unknown.Exit.Contains("7891/7892"),"unseen mixed exit remains unassigned");
         }
     }
 }

@@ -34,12 +34,15 @@ namespace ProxyHub {
         long failoverCount;
         void NetworkChanged(object sender,EventArgs args){ Clear(); }
         internal void Clear() {
-            Interlocked.Increment(ref generation);
-            cache.Clear();
+            lock(cache) {
+                Interlocked.Increment(ref generation);
+                cache.Clear();
+                Book.ResetNetwork();
+            }
             ResetCircuits();
         }
         internal void ResetCircuits() {
-            circuits.Clear();
+            lock(circuits)circuits.Clear();
             lock(healthLock) {
                 for(int i=0;i<3;i++) upstreamDownUntil[i]=DateTime.MinValue;
             }
@@ -49,9 +52,10 @@ namespace ProxyHub {
             bool portsChanged=!prev.Ports.SequenceEqual(next.Ports) || !prev.Protocols.SequenceEqual(next.Protocols);
             bool timeoutChanged=prev.DirectTimeout!=next.DirectTimeout;
             config=next.Copy();
-            if(timeoutChanged) {
+            Book.Configure(next);
+            if(timeoutChanged || portsChanged)lock(cache) {
                 Interlocked.Increment(ref generation);
-                cache.Clear();
+                if(timeoutChanged)cache.Clear();
             }
             if(portsChanged) {
                 ResetCircuits();
@@ -175,13 +179,13 @@ namespace ProxyHub {
         }
         static string CircuitKey(string host, int index) { return host+"|"+index; }
         void TripCircuit(string host, int index, DateTime now) {
-            if(circuits.Count>=4096) circuits.Clear();
             string key=CircuitKey(host,index);
-            Circuit prev;
-            if(!circuits.ContainsKey(key) && circuits.Count>=4096)return;
-            int strikes=(circuits.TryGetValue(key,out prev) && prev.Until.AddMinutes(5)>now?prev.Strikes:0)+1;
-            int minutes=strikes>=2?5:2;
-            circuits[key]=new Circuit { Strikes=strikes, Until=now.AddMinutes(minutes) };
+            lock(circuits) {
+                MakeRoom(circuits,4096,key,now,x=>x.Until);
+                Circuit prev;
+                int strikes=(circuits.TryGetValue(key,out prev) && prev.Until.AddMinutes(5)>now?prev.Strikes:0)+1;
+                circuits[key]=new Circuit {Strikes=strikes,Until=now.AddMinutes(strikes>=2?5:2)};
+            }
         }
         void MarkUpstreamDown(int index, DateTime now) {
             lock(healthLock) upstreamDownUntil[index]=now.AddSeconds(20);
@@ -222,7 +226,7 @@ namespace ProxyHub {
 
         sealed class Tunnel {
             internal TcpClient Client;
-            internal int Index;
+            internal int Index,Elapsed,Revision;
             internal ArraySegment<byte> Early;
         }
 
@@ -236,7 +240,25 @@ namespace ProxyHub {
             var result=await DialUpstream(host,port,cfg,index,cancel).ConfigureAwait(false);
             return new Tunnel {Client=result.Item1,Early=result.Item2,Index=index};
         }
-        static async void Discard(Task<Tunnel> pending) {
+        // The only retries happen before the SOCKS greeting completes, before Pump has access to any payload.
+        async Task<Tunnel> ServiceTunnel(string host,int port,Settings cfg,int service) {
+            int revision;
+            foreach(int i in Book.Candidates(service,out revision)) {
+                if(stopped)break;
+                var timer=System.Diagnostics.Stopwatch.StartNew();
+                try {
+                    var result=await ConnectCandidate(host,port,cfg,i,CancellationToken.None).ConfigureAwait(false);
+                    result.Elapsed=Math.Max(1,(int)timer.ElapsedMilliseconds);
+                    result.Revision=revision;
+                    if(Services.Owns(service,host))Book.Selected(service,i,revision);
+                    return result;
+                } catch(Exception) {
+                    if(!stopped && Services.Owns(service,host))Book.Network(service,i,false,0,null,revision);
+                }
+            }
+            throw new IOException("该服务暂无可用线路");
+        }
+        static async Task Discard(Task<Tunnel> pending) {
             try {
                 var t=await pending.ConfigureAwait(false);
                 if(t!=null)t.Client.Close();
@@ -275,7 +297,7 @@ namespace ProxyHub {
                         try {result=await task.ConfigureAwait(false);}
                         catch(Exception e) {
                             if(index<0)throw;
-                            if(!stopped) {
+                            if(!stopped && revision==generation) {
                                 if(e is SocketException && ((SocketException)e).SocketErrorCode==SocketError.ConnectionRefused)
                                     MarkUpstreamDown(index,Now());
                                 TripCircuit(host,index,Now());
@@ -286,11 +308,10 @@ namespace ProxyHub {
                         if(index>=0) {
                             foreach(int slow in running.Values) {
                                 if(slow<0) {
-                                    if(revision==generation && cache.Count<2048)
-                                        cache[host+"|"+port]=new Decision {Until=Now().AddMinutes(2)};
+                                    Remember(host+"|"+port,null,revision);
                                     continue;
                                 }
-                                if(choices.IndexOf(slow)>choices.IndexOf(index))continue;
+                                if(revision!=generation || choices.IndexOf(slow)>choices.IndexOf(index))continue;
                                 TripCircuit(host,slow,Now());
                                 reason="备用线路先连接成功";
                             }
@@ -304,7 +325,7 @@ namespace ProxyHub {
                     throw new IOException("没有可用的上游线路");
                 } finally {
                     stop.Cancel();
-                    foreach(var t in running.Keys)Discard(t);
+                    foreach(var t in running.Keys)Track(()=>Discard(t));
                 }
             }
         }

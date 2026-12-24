@@ -21,6 +21,11 @@ namespace ProxyHub {
         public int Mode = 0, Preferred = 0;
         public int AgPreferred=1;
         public bool WatchAntigravity;
+        public int[] ServiceModes;
+        public bool ServiceDiagnostics=true;
+        internal bool Managed(int id) {
+            return id>=0 && Mode==0 && ServiceModes!=null && ServiceModes[id]!=Services.Legacy;
+        }
         public string Rules = String.Join("\r\n", new [] {
             "openai.com Phantom", "chatgpt.com Phantom", "oaistatic.com Phantom",
             "oaiusercontent.com Phantom", "anthropic.com v2rayN", "claude.ai v2rayN",
@@ -46,6 +51,7 @@ namespace ProxyHub {
         public static T Decode<T>(string value) { return Json.Deserialize<T>(value); }
         public Settings Copy() {
             var copy=(Settings)MemberwiseClone();
+            if(ServiceModes!=null)copy.ServiceModes=(int[])ServiceModes.Clone();
             copy.Ports=(int[])Ports.Clone();
             copy.Protocols=(string[])Protocols.Clone();
             return copy;
@@ -71,9 +77,10 @@ namespace ProxyHub {
             return current;
         }
 
-        public static void Save(string file, object value) {
+        public static void Save(string file, object value) {WriteJson(file,Encode(value));}
+        internal static void WriteJson(string file,string json) {
             string temp=file+"."+Guid.NewGuid().ToString("N")+".new";
-            byte[] contents=Encoding.UTF8.GetBytes(Encode(value));
+            byte[] contents=Encoding.UTF8.GetBytes(json);
             bool created=false;
             try {
                 using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
@@ -92,6 +99,8 @@ namespace ProxyHub {
 
         internal const string SkyAddress="127.0.0.2", SkyInbound="ProxyHubSkydive";
         public string Config(int adapterPort=0,bool sky=false,string adapterKey=null) {
+            if(ServiceModes!=null && (ServiceModes.Length!=Services.Names.Length || ServiceModes.Any(n=>n<0 || n>Services.Legacy)))
+                throw new Exception("请检查服务选线策略。");
             if(DirectTimeout<500 || DirectTimeout>5000) throw new Exception("直连超时请设在 500–5000 毫秒之间。");
             if (Mode < 0 || Mode >= Modes.Length || Preferred < 0 || Preferred >= Names.Length ||
                 AgPreferred < 0 || AgPreferred >= Names.Length ||
@@ -115,6 +124,7 @@ namespace ProxyHub {
                 if(all.Contains(adapterPort))throw new Exception("内部端口冲突，请重新启动。");
                 Action<string,string> adapter=(name,user)=>proxies.Add(new {name=name,type="socks5",
                     server="127.0.0.1",port=adapterPort,udp=false,username=user,password=adapterKey});
+                for(int i=0;i<Services.Names.Length;i++)if(Managed(i))adapter("Service"+i,"s"+i);
                 if(smart)adapter("AutoDirect","auto");
                 adapter("FailoverFast","fast");
                 for(int i=0;i<Names.Length;i++)adapter("Failover"+Names[i],"p"+i);
@@ -137,6 +147,17 @@ namespace ProxyHub {
             };
             // The managed relay supports UDP. Only the ordinary TCP entry needs QUIC fallback.
             if(!sky)rules.Add("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
+            var covered=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string,string,int> serviceRule=(match,target,id)=>{
+                if(sky) {
+                    int policy=ServiceModes[id];
+                    if(Services.Locked(policy))target=Names[policy-4];
+                    else if(policy>0)target="Prefer"+Names[policy-1];
+                    else if(target==AgRoute.Group)target="Prefer"+Names[AgPreferred];
+                    rules.Add("AND,((NETWORK,UDP),("+match+")),"+target);
+                }
+                rules.Add(match+",Service"+id);
+            };
             int row = 0;
             foreach (string line in (Rules ?? "").Split('\n')) {
                 row++;
@@ -157,6 +178,12 @@ namespace ProxyHub {
                         (dest==AgRoute.Group?"DOMAIN,":"DOMAIN-SUFFIX,")+key;
                     if(sky && String.Equals(key,"@Skydive.exe",StringComparison.OrdinalIgnoreCase))
                         rules.Add("IN-NAME,"+SkyInbound+","+dest);
+                    covered.Add(key);
+                    int id=Services.MatchKey(key);
+                    if(adaptive && Managed(id) && (Names.Contains(fields[1]) || dest=="Fast" || dest==AgRoute.Group)) {
+                        serviceRule(id==Services.Ag?"DOMAIN,"+key:match,dest,id);
+                        continue;
+                    }
                     if(adaptive && (Names.Contains(fields[1]) || dest=="Fast")) {
                         if(sky)rules.Add("AND,((NETWORK,UDP),("+match+")),"+dest);
                         dest="Failover"+fields[1];
@@ -164,6 +191,10 @@ namespace ProxyHub {
                     rules.Add(match+","+dest);
                 }
             }
+            if(adaptive)for(int id=0;id<Services.Names.Length;id++)if(Managed(id))
+                foreach(string key in Services.Keys[id])if(!covered.Contains(key))
+                    serviceRule(key.StartsWith("@")?"PROCESS-NAME,"+key.Substring(1):
+                        (id==Services.Ag?"DOMAIN,":"DOMAIN-SUFFIX,")+key,"Fast",id);
             if(rules.Any(r=>r.EndsWith(","+AgRoute.Group,StringComparison.Ordinal)))
                 groups.Add(new {name=AgRoute.Group,type="select",proxies=AgRoute.Order(AgPreferred).Select(i=>Names[i]).ToArray()});
             // The direct-first adapter only speaks TCP. Unknown relay destinations

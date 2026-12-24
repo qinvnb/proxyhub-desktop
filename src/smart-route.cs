@@ -28,11 +28,12 @@ namespace ProxyHub {
         readonly ConcurrentDictionary<string,Decision> cache=new ConcurrentDictionary<string,Decision>();
         readonly ConcurrentDictionary<TcpClient,byte> clients=new ConcurrentDictionary<TcpClient,byte>();
         readonly ConcurrentDictionary<TcpClient,Tuple<string,int>> exits=new ConcurrentDictionary<TcpClient,Tuple<string,int>>();
-        internal Dictionary<string,int> ActiveExits() {
-            var result=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
-            foreach(var pair in exits.Values) {
-                int previous;
-                result[pair.Item1]=result.TryGetValue(pair.Item1,out previous) && previous!=pair.Item2 ? -1 : pair.Item2;
+        internal Dictionary<string,HashSet<int>> ActiveExits() {
+            var result=new Dictionary<string,HashSet<int>>(StringComparer.OrdinalIgnoreCase);
+            foreach(var entry in exits.Values) {
+                HashSet<int> ports;
+                if(!result.TryGetValue(entry.Item1,out ports))result[entry.Item1]=ports=new HashSet<int>();
+                ports.Add(entry.Item2);
             }
             return result;
         }
@@ -48,13 +49,18 @@ namespace ProxyHub {
         internal Func<DateTime> Now=()=>DateTime.UtcNow;
         DateTime nextCleanup;
         internal int Port {get;private set;}
-        public SmartRoute(Settings settings) {
+        internal readonly ServiceBook Book;
+        public SmartRoute(Settings settings,string historyFolder=null) {
+            Book=new ServiceBook(settings,historyFolder);
+#if !PROXYHUB_TESTS
+            Book.Probe=CheckServiceEndpoint;
+#endif
             config=settings.Copy();
             listener.ExclusiveAddressUse=true;
             listener.Start(128);
             Port=((IPEndPoint)listener.LocalEndpoint).Port;
             NetworkChange.NetworkAddressChanged+=NetworkChanged;
-            Accept();
+            Track(Accept);
         }
         static string GenerateToken() {
             var raw=new byte[16];
@@ -69,8 +75,11 @@ namespace ProxyHub {
             for(int i=0;i<a.Length;i++) diff|=(a[i]^b[i]);
             return diff==0;
         }
-        static bool ParseRouteUser(string user, out bool tryDirect, out int preferred) {
-            tryDirect=false; preferred=-1;
+        static bool ParseRouteUser(string user, out bool tryDirect, out int preferred,out int service) {
+            tryDirect=false; preferred=-1;service=-1;
+            if(user.Length==2 && user[0]=='s' && user[1]>='0' && user[1]<'0'+Services.Names.Length) {
+                service=user[1]-'0';return true;
+            }
             if(user=="auto") { tryDirect=true; return true; }
             if(user=="fast") return true;
             if(user=="p0") { preferred=0; return true; }
@@ -78,13 +87,30 @@ namespace ProxyHub {
             if(user=="p2") { preferred=2; return true; }
             return false;
         }
-        async void Accept() {
+        // Only the accept loop and its descendants can start work that uses these semaphores.
+        int workers,disposed;
+        internal static void Observe(Task task) {
+            if(!task.IsCompleted)task.ContinueWith(t=>{var ignored=t.Exception;},CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+            else if(task.IsFaulted){var ignored=task.Exception;}
+        }
+        void Track(Func<Task> work) {
+            Interlocked.Increment(ref workers);
+            work().ContinueWith(t=>{
+                if(t.IsFaulted){var ignored=t.Exception;}
+                if(Interlocked.Decrement(ref workers)==0) {
+                    foreach(var gate in locks)gate.Dispose();
+                    capacity.Dispose();
+                }
+            },CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+        }
+        async Task Accept() {
             while(!stopped) {
                 try {
                     var client=await listener.AcceptTcpClientAsync().ConfigureAwait(false);
                     if(stopped || !capacity.Wait(0)){client.Close();continue;}
                     clients.TryAdd(client,0);
-                    Handle(client);
+                    Track(()=>Handle(client));
                     continue;
                 } catch(ObjectDisposedException){return;}
                 catch(SocketException){}
@@ -107,7 +133,7 @@ namespace ProxyHub {
             if(len==0) throw new IOException();
             return await Read(s,len).ConfigureAwait(false);
         }
-        async void Handle(TcpClient source) {
+        async Task Handle(TcpClient source) {
             TcpClient target=null;
             bool ready=false;
             FirstResponse firstResponse=null;
@@ -116,7 +142,7 @@ namespace ProxyHub {
                 source.NoDelay=true;
                 var input=source.GetStream();
                 bool tryDirect,direct;
-                int preferred;
+                int preferred,service;
                 string host;
                 int port;
                 int index;
@@ -133,7 +159,7 @@ namespace ProxyHub {
                     var passBytes=passLen[0]>0?await Read(input,passLen[0]).ConfigureAwait(false):new byte[0];
                     string user=Encoding.ASCII.GetString(userBytes);
                     string pass=Encoding.ASCII.GetString(passBytes);
-                    if(!FixedTimeEquals(pass,AuthToken) || !ParseRouteUser(user,out tryDirect,out preferred)) {
+                    if(!FixedTimeEquals(pass,AuthToken) || !ParseRouteUser(user,out tryDirect,out preferred,out service)) {
                         await Write(input,new byte[]{1,1}).ConfigureAwait(false);
                         return;
                     }
@@ -146,22 +172,28 @@ namespace ProxyHub {
                     port=bytes[0]*256+bytes[1];
                     if(port==0 || host.Length==0 || host.Length>253 || Uri.CheckHostName(host)==UriHostNameType.Unknown ||
                         host.Any(c=>c<=32 || c>=127))return;
+                    int rev=generation;
                     Settings cfg=config;
                     if(tryDirect && !cfg.UseSmart)return;
-                    var winner=await SelectTunnel(host,port,cfg,tryDirect,preferred).ConfigureAwait(false);
+                    var winner=service>=0?await ServiceTunnel(host,port,cfg,service).ConfigureAwait(false):
+                        await SelectTunnel(host,port,cfg,tryDirect,preferred).ConfigureAwait(false);
                     target=winner.Client;
                     index=winner.Index;
                     direct=index<0;
                     if(stopped)throw new IOException();
-                    exits[source]=Tuple.Create(host+":"+port,direct ? 0 : cfg.Ports[index]);
+                    string adapter=service>=0?"Service"+service:tryDirect?"AutoDirect":
+                        preferred<0?"FailoverFast":"Failover"+Settings.Names[preferred];
+                    exits[source]=Tuple.Create(adapter+"|"+host+":"+port,direct ? 0 : cfg.Ports[index]);
                     target.NoDelay=true;
                     await Write(input,new byte[]{5,0,0,1,0,0,0,0,0,0}).ConfigureAwait(false);
                     ready=true;
-                    int rev=generation;
                     firstResponse=new FirstResponse(delegate(bool error) {
                         if(stopped || rev!=generation)return;
-                        if(direct) {
-                            if(error)cache[host+"|"+port]=new Decision {Until=Now().AddMinutes(2)};
+                        if(service>=0) {
+                            if(Services.Owns(service,host) && cfg.Ports[index]==config.Ports[index])
+                                Book.Network(service,index,!error,winner.Elapsed,null,winner.Revision);
+                        } else if(direct) {
+                            if(error)Remember(host+"|"+port,null,rev);
                         } else if(error)TripCircuit(host,index,Now());
                         else ClearTrip(host,index);
                     });
@@ -223,7 +255,6 @@ namespace ProxyHub {
                 return await task.ConfigureAwait(false);
             }
         }
-        static async void Observe(Task task){try {await task.ConfigureAwait(false);}catch(Exception){}}
         static async Task<TcpClient> Dial(IPAddress address,int port,int timeout) {
             var tcp=new TcpClient(address.AddressFamily);
             try {
@@ -274,14 +305,27 @@ namespace ProxyHub {
                         if(ip!=null && !stopped && !cancel.IsCancellationRequested && remaining>0)connection=await Dial(ip,port,remaining).ConfigureAwait(false);
                     } catch(InvalidOperationException){throw;}
                     catch(Exception) {connection=null;}
-                    if(!stopped && !cancel.IsCancellationRequested && revision==generation) {
-                        if(cache.Count>=2048)cache.Clear();
-                        cache[key]=new Decision {Address=connection==null?null:ip,Until=Now().AddMinutes(connection==null?2:15)};
-                    }
+                    if(!cancel.IsCancellationRequested)Remember(key,connection==null?null:ip,revision);
                     return connection;
                 }
             } finally {gate.Release();}
             return await DialCached(key,known,port,cfg.DirectTimeout).ConfigureAwait(false);
+        }
+        // Writers serialize admission only. Readers and established sockets never wait for trimming.
+        static void MakeRoom<T>(ConcurrentDictionary<string,T> table,int limit,string key,DateTime now,Func<T,DateTime> expiry) {
+            if(table.ContainsKey(key) || table.Count<limit)return;
+            var entries=(ICollection<KeyValuePair<string,T>>)table;
+            foreach(var pair in table)if(expiry(pair.Value)<=now)entries.Remove(pair);
+            if(table.Count<limit)return;
+            foreach(var pair in table.OrderBy(p=>expiry(p.Value)).Take(limit/4))entries.Remove(pair);
+        }
+        void Remember(string key,IPAddress address,int revision) {
+            lock(cache) {
+                if(stopped || generation!=revision)return;
+                var now=Now();
+                MakeRoom(cache,2048,key,now,x=>x.Until);
+                cache[key]=new Decision {Address=address,Until=now.AddMinutes(address==null?2:15)};
+            }
         }
         async Task<TcpClient> DialCached(string key,Decision known,int port,int timeout) {
             Interlocked.Increment(ref cacheHits);
@@ -358,9 +402,11 @@ namespace ProxyHub {
             } catch(Exception) {return false;}
         }
         public void Dispose() {
+            if(Interlocked.Exchange(ref disposed,1)!=0)return;
             stopped=true;listener.Stop();
             NetworkChange.NetworkAddressChanged-=NetworkChanged;
             foreach(var c in clients.Keys)c.Close();
+            Book.Flush(true);
             Clear();
         }
     }

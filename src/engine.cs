@@ -55,12 +55,20 @@ namespace ProxyHub {
         readonly string pipe = "proxy-hub-" + Guid.NewGuid().ToString("N");
         readonly ChildJob job = new ChildJob();
         Process child;
+        bool disposed;
         volatile bool skyEnabled;
         internal bool SkyEnabled {get{return skyEnabled;}}
         readonly object reloadGate=new object();
-        internal SmartRoute Smart;
-        public void ClearCache(){if(Smart!=null)Smart.Clear();}
-        public bool Running { get { return child != null && !child.HasExited; } }
+        internal volatile SmartRoute Smart;
+        internal string ServiceDirectory;
+        public void ClearCache(){var adapter=Smart;if(adapter!=null)adapter.Clear();}
+        public bool Running {
+            get {
+                var process=child;
+                try {return Smart!=null && process!=null && !process.HasExited;}
+                catch(InvalidOperationException){return false;}
+            }
+        }
         internal static bool PortAvailable(int port) {
             return FirstRun.CanBind(port);
         }
@@ -69,7 +77,7 @@ namespace ProxyHub {
             if (!File.Exists(Binary)) throw new Exception("找不到 Clash Verge 安装目录中的 verge-mihomo.exe。");
             Directory.CreateDirectory(folder);
             if(!PortAvailable(settings.Port)) throw new PortBusyException(settings.Port);
-            Smart=new SmartRoute(settings);
+            Smart=new SmartRoute(settings,ServiceDirectory);
             ConfigureService(settings);
             string json=settings.Config(Smart.Port,false,Smart.AuthToken);
             var info = new ProcessStartInfo(Binary, "-d \"" + folder + "\" -ext-ctl-pipe \\\\.\\pipe\\" + pipe +
@@ -97,10 +105,12 @@ namespace ProxyHub {
         }
         // HTTP/1.0 with connection close keeps replies bounded and avoids a TCP management listener.
         string RequestRaw(string verb, string path, string body=null,int timeout=2500) {
+            var adapter=Smart;
+            if(adapter==null)throw new ObjectDisposedException("Engine");
             using (var s = new NamedPipeClientStream(".",pipe,PipeDirection.InOut,PipeOptions.Asynchronous,
                 System.Security.Principal.TokenImpersonationLevel.Identification)) {
                 s.Connect(timeout);
-                Peer.RequireServer(s.SafePipeHandle,child.Id);
+                Peer.RequireServer(s.SafePipeHandle,adapter.CoreId);
                 using (var timer = new Timer(_ => s.Dispose(),null,timeout,Timeout.Infinite)) {
                     byte[] data = Encoding.UTF8.GetBytes(body ?? "");
                     byte[] header = Encoding.ASCII.GetBytes(verb+" "+path+" HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "+data.Length+"\r\n\r\n");
@@ -237,6 +247,7 @@ namespace ProxyHub {
             return false;
         }
         void LoadRoutes(Settings settings,bool sky) {
+            if(Smart==null)throw new ObjectDisposedException("Engine");
             Request("PUT","/configs?force=true",Settings.Encode(new {payload=settings.Config(Smart.Port,sky,Smart.AuthToken)}),6000);
             skyEnabled=sky;
             Smart.Configure(settings);
@@ -304,7 +315,9 @@ namespace ProxyHub {
         }
         // HTTP/1.0 avoids chunk framing on the newline-delimited traffic stream.
         internal IDisposable WatchTraffic(Action<long,long> sample) {
-            int pid=child.Id;
+            var adapter=Smart;
+            if(adapter==null)throw new ObjectDisposedException("Engine");
+            int pid=adapter.CoreId;
             var channel=new NamedPipeClientStream(".",pipe,PipeDirection.InOut,PipeOptions.Asynchronous,
                 System.Security.Principal.TokenImpersonationLevel.Identification);
             Task.Run(delegate {
@@ -334,10 +347,12 @@ namespace ProxyHub {
         public State Read() {return Read(true);}
         internal State Read(bool includeTraffic) {
             var result = new State();
-            // The service monitor only fetches connection metadata on a suspected failure.
+            // Traffic counters, legacy failover and service attribution share one lazy snapshot per poll.
+            var sample=BeginSample();
             var connTask = includeTraffic ? Task.Run(() => RequestRaw("GET","/connections")) : null;
+            var snapshot=new Lazy<RouteRow[]>(()=>Connections(sample,connTask==null?null:connTask.GetAwaiter().GetResult()));
             try {
-                ReadRoutes(result);
+                ReadRoutes(result,sample,snapshot);
             } catch {
                 if(connTask!=null)connTask.ContinueWith(t=>{var ignored=t.Exception;},TaskContinuationOptions.OnlyOnFaulted);
                 throw;
@@ -346,10 +361,13 @@ namespace ProxyHub {
                 ReadTraffic(result,connTask.GetAwaiter().GetResult());
                 result.HasTraffic=true;
             }
-            Smart.Update(result);
+            if(sample.Adapter==Smart && sample.Config==routing) {
+                sample.Adapter.Update(result);
+                Maintain(result.Fast,sample,snapshot);
+            }
             return result;
         }
-        void ReadRoutes(State result) {
+        void ReadRoutes(State result,ExitSample sample,Lazy<RouteRow[]> snapshot) {
             var nodes = (Map)Request("GET","/proxies")["proxies"];
             for(int i=0;i<3;i++) {
                 string key=Settings.Names[i];
@@ -359,10 +377,12 @@ namespace ProxyHub {
                 result.Preferred[i]=(string)((Map)nodes["Prefer"+key])["now"];
             }
             result.Fast=(string)((Map)nodes["Fast"])["now"];
-            if(nodes.ContainsKey(AgRoute.Group)) {
-                lock(reloadGate) {
+            lock(reloadGate) {
+                if(sample.Adapter!=Smart || sample.Config!=routing)return;
+                if(routing.Managed(Services.Ag))result.ServiceNote=ServiceNote();
+                if(nodes.ContainsKey(AgRoute.Group)) {
                     try {
-                        CheckService((string)((Map)nodes[AgRoute.Group])["now"]);
+                        CheckService((string)((Map)nodes[AgRoute.Group])["now"],snapshot);
                         result.ServiceNote=ServiceNote();
                     } catch(Exception) {result.ServiceNote="Antigravity 诊断暂不可用，将在下次刷新重试。";}
                 }
@@ -377,11 +397,21 @@ namespace ProxyHub {
             }
         }
         public void Dispose() {
-            if(Smart!=null){Smart.Dispose();Smart=null;}
-            if (child!=null) {
-                try { if (!child.HasExited) child.Kill(); child.WaitForExit(1500); }
+            SmartRoute adapter;
+            Process process;
+            lock(reloadGate)lock(exitGate) {
+                if(disposed)return;
+                disposed=true;
+                adapter=Smart;
+                Smart=null;
+                process=child;
+                child=null;
+            }
+            if(adapter!=null)adapter.Dispose();
+            if (process!=null) {
+                try { if (!process.HasExited) process.Kill(); process.WaitForExit(1500); }
                 catch (InvalidOperationException) {}
-                finally { child.Dispose(); child=null; job.Dispose(); }
+                finally { process.Dispose(); job.Dispose(); }
             } else job.Dispose();
         }
     }

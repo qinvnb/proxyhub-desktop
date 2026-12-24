@@ -37,14 +37,15 @@ namespace ProxyHub {
             left.Width=394;
             Rules=Field("智能分流规则",source.Rules,204);
             var reset=ActionButton("恢复默认规则",122,delegate {Rules.Text=new Settings().Rules;});
-            var watch=new CheckBox {Content="Antigravity 自动选线",IsChecked=source.WatchAntigravity,FontWeight=FontWeights.SemiBold};
+            var watch=new CheckBox {Content="Antigravity 专用组",IsChecked=source.WatchAntigravity,FontWeight=FontWeights.SemiBold};
             var ag=Pick("Antigravity 首选线路",Settings.Labels,source.AgPreferred,140);
+            watch.IsEnabled=ag.IsEnabled=!source.Managed(Services.Ag);
             var right=Stack(
                 Card(350,Row(44,Heading("智能分流规则"),reset),new Border {Height=6},Rules,
                     Row(70,Hint("按行从上到下匹配，域名或 @程序.exe 后加空格和目标。\n目标可选 Phantom、Clash、v2rayN、Fast、Balance、DIRECT、\nREJECT 或 Antigravity 专用组。"))),
                 new Border {Height=14},
                 Card(144,Row(44,watch,Small("首选",32),ag),Divider(),
-                    Row(54,Hint("开启后检测专用组的接口，并在本机检查新增日志中的地区错误。\n切换线路后，请重新发送失败的消息。"))));
+                    Row(54,Hint(source.Managed(Services.Ag)?"当前由「服务健康」管理选线。选择「按原规则」可恢复专用组。\n分流规则中指向专用组的接口也会随服务切换。":"开启后检测专用组的接口，并在本机检查新增日志中的地区错误。\n切换线路后，请重新发送失败的消息。"))));
             var save=ActionButton("应用设置",124,delegate {
                 Result.Port=Entry.Value;Result.Interval=interval.Value;Result.DirectTimeout=timeout.Value;
                 Result.TestUrl=url.Text.Trim();Result.Rules=Rules.Text;

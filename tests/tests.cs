@@ -159,7 +159,7 @@ namespace ProxyHub {
             for(int i=0;i<140 && !desk.IsClosed;i++){Pump();Thread.Sleep(50);}
             Check(desk.IsClosed && Engine.PortAvailable(port),"tray session exits cleanly");
         }
-        static void Pump() {
+        internal static void Pump() {
             Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background,new Action(delegate {}));
         }
         static IEnumerable<T> Elements<T>(DependencyObject parent) where T:FrameworkElement {
@@ -358,7 +358,7 @@ namespace ProxyHub {
         }
         static void CheckLayout(PanelWindow form,int dpi,string folder) {
             form.UpdateLayout();
-            var controls=Elements<FrameworkElement>(form.View).Where(c=>
+            var controls=Elements<FrameworkElement>(form.View).Where(c=>c.IsVisible).Where(c=>
                 (c is Button && !(c.Parent is StackPanel && ((StackPanel)c.Parent).Parent is NumberField)) ||
                 c is NumberField || c is ComboBox || c is CheckBox || (c is TextBox && !(c.Parent is NumberField))).ToArray();
             Func<FrameworkElement,Rect> bounds=c=>new Rect(c.TranslatePoint(new Point(),form.View),c.RenderSize);
@@ -393,7 +393,7 @@ namespace ProxyHub {
                 desk.ApplyLook(dark);
                 CheckRestoredFrame(desk);
                 var root=desk.Board.Root;
-                foreach(var action in new[]{"Minimize","Close","Copy","Settings","Relay","Report","Power","Theme","Check","Speed"}
+                foreach(var action in new[]{"Minimize","Close","Copy","Settings","Relay","Report","Health","Power","Theme","Check","Speed"}
                     .Select(desk.Board.ActionPart).Concat(desk.Board.Modes).Concat(desk.Board.Locks).Concat(desk.Board.Launch)) {
                     var center=action.TranslatePoint(new System.Windows.Point(action.ActualWidth/2,action.ActualHeight/2),root);
                     var hit=root.InputHitTest(center) as System.Windows.DependencyObject;
@@ -524,7 +524,7 @@ namespace ProxyHub {
             s=Settings.Load(file);
             Check(s.Port==7890 && s.Ports[0]==7891 && s.UseSmart && s.Rules=="example.com Clash","preserve current swapped ports and rules");
         }
-        static void Check(bool ok,string label) {
+        internal static void Check(bool ok,string label) {
             if(!ok) throw new Exception(label);
             Console.WriteLine("PASS "+label);
         }
@@ -617,9 +617,11 @@ namespace ProxyHub {
                         TestUrl="http://test.invalid/ok",Rules="probe.invalid Clash",Port=25741};
                     string folder=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"core");
                     e.Start(folder,cfg);
+                    Check(e.Report().Rows!=null,"live diagnostic snapshot from isolated core");
                     AgTests.Run(folder);
                     CheckSmart(cfg,e);
                     CheckFailover(cfg,e,a,b,c);
+                    CheckServices(cfg,e,a,b,c,folder);
                     e.Test(cfg);
                     Thread.Sleep(350);
                     var state=e.Read();
@@ -712,6 +714,7 @@ namespace ProxyHub {
                         if(err!=null) Console.WriteLine(err.StackTrace);
                     };
                     Check(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),new IntPtr(-4)),"per monitor DPI v2 process");
+                    CheckHealthWindow(folder);
                     var held=new TcpListener(IPAddress.Loopback,initial.Port);
                     held.ExclusiveAddressUse=true;
                     held.Start();
@@ -744,6 +747,7 @@ namespace ProxyHub {
                         Check(d.Board.TextPart("Diagnostic").Text.Contains("测试通过"),"entry test from dashboard");
                         for(int i=0;i<60 && !d.Board.TextPart("Status").Text.Contains("正在运行");i++){Pump();Thread.Sleep(50);}
                         Check(d.Board.TextPart("Status").Text.Contains("正在运行"),"dashboard ready after test");
+                        d.CheckExitRollback();
                         var original=File.ReadAllText(Path.Combine(folder,"settings.json"));
                         var entryField=Elements<NumberField>(processDialog.View).Single();
                         var portInput=entryField.Input;
